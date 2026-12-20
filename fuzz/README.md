@@ -11,6 +11,7 @@ out-of-bounds read, an unbounded allocation, or an unbounded loop.
 |----------|---------|
 | `import` | vdev label, config nvlist (XDR), uberblock scan + checksum, MOS root |
 | `walk`   | dnode indirect tree, ZAP (micro + fat), DSL walk, file read + decompress |
+| `link`   | symlink targets: SA registry and layout walk, bonus and spill buffer parse, legacy znode |
 | `path`   | multi-member import + topology match, hostile dataset/file path resolve |
 
 ## Running
@@ -19,6 +20,7 @@ out-of-bounds read, an unbounded allocation, or an unbounded loop.
 cargo +nightly fuzz run import
 cargo +nightly fuzz run walk
 cargo +nightly fuzz run path
+cargo +nightly fuzz run link
 ```
 
 ## Seeding (important)
