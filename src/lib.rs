@@ -74,6 +74,7 @@ mod dataset;
 mod error;
 mod file;
 mod pool;
+mod symlink;
 mod vdev;
 mod walk;
 
@@ -370,6 +371,48 @@ impl<R: BlockRead> Zfs<R> {
         )
     }
 
+    /// Read the target of the symlink at `link_path` within `dataset_path`: the
+    /// target's bytes, without a terminating NUL, at most
+    /// [`MAX_SYMLINK_BYTES`]. A path that isn't a symlink is
+    /// [`Error::NotASymlink`]. The target is returned as stored, so it may be
+    /// relative (to the link's directory) or absolute.
+    pub fn read_link(
+        &mut self,
+        dataset_path: &[&str],
+        link_path: &[&str],
+    ) -> core::result::Result<Vec<u8>, Error> {
+        let order = self.pool.order;
+        let ds = self.open_dataset(dataset_path)?;
+        if link_path.is_empty() {
+            return Err(Error::NotASymlink);
+        }
+        let (obj, value) = dataset::resolve_path(
+            &mut self.members,
+            &self.pool.topology,
+            &ds,
+            order,
+            link_path,
+        )?;
+        if dirent_kind(value) != EntryKind::Symlink {
+            return Err(Error::NotASymlink);
+        }
+        let object = walk::read_object(
+            &mut self.members,
+            &self.pool.topology,
+            &ds.meta_dnode,
+            obj,
+            order,
+        )?;
+        symlink::read_target(
+            &mut self.members,
+            &self.pool.topology,
+            &ds,
+            &object,
+            obj,
+            order,
+        )
+    }
+
     /// Walk the MOS + DSL to the dataset named by `dataset_path` and open its
     /// object set.
     fn open_dataset(
@@ -415,6 +458,11 @@ impl<R: BlockRead> Zfs<R> {
 /// holey file); this cap refuses the allocation rather than letting it abort the
 /// boot (mirrors lamboot's `MAX_BOOT_FILE_BYTES`). (SPEC-LAMZFS §2.5.)
 pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Longest symlink target [`Zfs::read_link`] returns: `PATH_MAX`. OpenZFS
+/// refuses to create a longer one, so a longer declared length is corrupt or
+/// hostile.
+pub const MAX_SYMLINK_BYTES: usize = 4096;
 
 /// Upper bound on datasets returned by [`Zfs::datasets`] — a crafted DSL tree
 /// cannot drive an unbounded enumeration (SPEC-LAMZFS §2.5).

@@ -51,6 +51,10 @@ const DNODE_FLAG_SPILL_BLKPTR: u8 = 1 << 2;
 pub(crate) struct ObjectDnode {
     pub dnode: Dnode,
     pub bonus: Vec<u8>,
+    /// The raw 128-byte spill block pointer when the dnode carries one. It's
+    /// decoded only by the system-attribute reader, so a bad pointer on an
+    /// object nobody asks about can't fail an unrelated walk.
+    pub spill: Option<Vec<u8>>,
 }
 
 /// Read and decode the object set rooted at `bp` (the value is owned — the meta
@@ -107,9 +111,14 @@ pub(crate) fn read_object<R: BlockRead>(
     )?;
     let extra_slots = u64::from(first[DN_EXTRA_SLOTS]);
     if extra_slots == 0 {
+        let spill = spill_bytes(&first);
         let dnode = decode_dnode(&first, objnum, order)?;
         let bonus = dnode.bonus_used().to_vec();
-        return Ok(ObjectDnode { dnode, bonus });
+        return Ok(ObjectDnode {
+            dnode,
+            bonus,
+            spill,
+        });
     }
 
     // A large dnode never crosses its dnode block.
@@ -144,7 +153,21 @@ pub(crate) fn read_object<R: BlockRead>(
     slot0[DN_BONUSLEN + 1] = 0;
     let dnode = decode_dnode(&slot0, objnum, order)?;
     let bonus = full[bonus_start..bonus_start + bonus_len].to_vec();
-    Ok(ObjectDnode { dnode, bonus })
+    Ok(ObjectDnode {
+        dnode,
+        bonus,
+        spill: spill_bytes(&full),
+    })
+}
+
+/// The spill block pointer: the last 128 bytes of the dnode (of all its slots
+/// for a large dnode), present when `DNODE_FLAG_SPILL_BLKPTR` is set.
+fn spill_bytes(dnode_bytes: &[u8]) -> Option<Vec<u8>> {
+    if dnode_bytes.get(DN_FLAGS)? & DNODE_FLAG_SPILL_BLKPTR == 0 {
+        return None;
+    }
+    let start = dnode_bytes.len().checked_sub(BLKPTR_SIZE)?;
+    dnode_bytes.get(start..).map(<[u8]>::to_vec)
 }
 
 /// Decode one 512-byte dnode slot.

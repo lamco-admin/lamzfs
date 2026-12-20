@@ -17,6 +17,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Symlink targets.** `Zfs::read_link` returns the target of a symlink as the
+  bytes OpenZFS stored, at most `MAX_SYMLINK_BYTES` (4096, `PATH_MAX`); a path
+  that isn't a link is `NotASymlink`. On a dataset with system attributes the
+  target is the `ZPL_SYMLINK` attribute, which sits in the bonus buffer when it
+  fits and in the spill block when it doesn't. It comes after other
+  variable-length attributes (an ACL), so no fixed offset finds it: The reader
+  walks the dataset's `SA_ATTRS` registry and layouts, then the buffer's length
+  table. A dataset from before system attributes keeps the target after the
+  znode in the bonus buffer, or in the first data block, and both read too. A
+  declared length past the cap, a header that doesn't match its layout, and
+  attributes that run past the buffer are errors. The `link` fuzz target covers
+  it, and `tests/symlinks.rs` reads the link in every readable fixture pool.
 - The fuzz targets read sparse pool images (only the non-zero 4 KiB blocks), so
   they can be seeded from the real pool fixtures, and CI now runs each target
   weekly and on every PR instead of only building it. CI also denies `unwrap`,
