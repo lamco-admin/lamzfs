@@ -192,9 +192,7 @@ const SA_SIZE_OFFSET_STD: usize = 8;
 /// parsing the SA_ATTRS registry for arbitrary layouts is a later refinement.
 pub(crate) fn sa_file_size(bonus: &[u8], order: EndianOrder) -> Result<u64> {
     let unsupported = Error::UnsupportedFeature("sa_layout");
-    let magic_bytes = bonus
-        .first_chunk::<4>()
-        .ok_or(unsupported.clone())?;
+    let magic_bytes = bonus.first_chunk::<4>().ok_or(unsupported.clone())?;
     let magic = match order {
         EndianOrder::Big => u32::from_be_bytes(*magic_bytes),
         EndianOrder::Little => u32::from_le_bytes(*magic_bytes),
