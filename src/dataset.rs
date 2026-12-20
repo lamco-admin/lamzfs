@@ -192,25 +192,33 @@ const SA_SIZE_OFFSET_STD: usize = 8;
 /// parsing the SA_ATTRS registry for arbitrary layouts is a later refinement.
 pub(crate) fn sa_file_size(bonus: &[u8], order: EndianOrder) -> Result<u64> {
     let unsupported = Error::UnsupportedFeature("sa_layout");
-    let magic_bytes = bonus.get(0..4).ok_or(unsupported.clone())?;
+    let magic_bytes = bonus
+        .first_chunk::<4>()
+        .ok_or(unsupported.clone())?;
     let magic = match order {
-        EndianOrder::Big => u32::from_be_bytes(magic_bytes.try_into().unwrap()),
-        EndianOrder::Little => u32::from_le_bytes(magic_bytes.try_into().unwrap()),
+        EndianOrder::Big => u32::from_be_bytes(*magic_bytes),
+        EndianOrder::Little => u32::from_le_bytes(*magic_bytes),
     };
     if magic != SA_MAGIC {
         return Err(unsupported);
     }
-    let info_bytes = bonus.get(4..6).ok_or(unsupported.clone())?;
+    let info_bytes = bonus
+        .get(4..)
+        .and_then(<[u8]>::first_chunk::<2>)
+        .ok_or(unsupported.clone())?;
     let layout_info = match order {
-        EndianOrder::Big => u16::from_be_bytes(info_bytes.try_into().unwrap()),
-        EndianOrder::Little => u16::from_le_bytes(info_bytes.try_into().unwrap()),
+        EndianOrder::Big => u16::from_be_bytes(*info_bytes),
+        EndianOrder::Little => u16::from_le_bytes(*info_bytes),
     };
     // High 6 bits of layout_info hold the SA header size in 8-byte units.
     let hdrsz = usize::from((layout_info >> 10) & 0x3f) * 8;
     let off = hdrsz + SA_SIZE_OFFSET_STD;
-    let size_bytes = bonus.get(off..off + 8).ok_or(unsupported)?;
+    let size_bytes = bonus
+        .get(off..)
+        .and_then(<[u8]>::first_chunk::<8>)
+        .ok_or(unsupported)?;
     Ok(match order {
-        EndianOrder::Big => u64::from_be_bytes(size_bytes.try_into().unwrap()),
-        EndianOrder::Little => u64::from_le_bytes(size_bytes.try_into().unwrap()),
+        EndianOrder::Big => u64::from_be_bytes(*size_bytes),
+        EndianOrder::Little => u64::from_le_bytes(*size_bytes),
     })
 }

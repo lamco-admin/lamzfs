@@ -113,9 +113,11 @@ fn zle_decode(src: &[u8], lsize: usize) -> Result<Vec<u8>> {
 #[cfg(feature = "lz4")]
 fn lz4_decode(src: &[u8], lsize: usize) -> Result<Vec<u8>> {
     let bad = |token| Error::BadCompression { comp: 15, token };
-    let len_bytes = src.get(..4).ok_or_else(|| bad("lz4_no_prefix"))?;
-    let clen = u32::from_be_bytes(len_bytes.try_into().unwrap()) as usize;
-    let block = src.get(4..4 + clen).ok_or_else(|| bad("lz4_short"))?;
+    let (len_bytes, rest) = src
+        .split_first_chunk::<4>()
+        .ok_or_else(|| bad("lz4_no_prefix"))?;
+    let clen = u32::from_be_bytes(*len_bytes) as usize;
+    let block = rest.get(..clen).ok_or_else(|| bad("lz4_short"))?;
     let mut dst = vec![0u8; lsize];
     let n = lz4_flex::block::decompress_into(block, &mut dst).map_err(|_| bad("lz4_decode"))?;
     if n != lsize {
@@ -161,9 +163,11 @@ fn zstd_decode(src: &[u8], lsize: usize) -> Result<Vec<u8>> {
     use ruzstd::io::Read as _;
     const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
     let bad = |token| Error::BadCompression { comp: 16, token };
-    let hdr = src.get(..8).ok_or_else(|| bad("zstd_no_hdr"))?;
-    let clen = u32::from_be_bytes(hdr[..4].try_into().unwrap()) as usize;
-    let frame = src.get(8..8 + clen).ok_or_else(|| bad("zstd_short"))?;
+    let (hdr, rest) = src
+        .split_first_chunk::<8>()
+        .ok_or_else(|| bad("zstd_no_hdr"))?;
+    let clen = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+    let frame = rest.get(..clen).ok_or_else(|| bad("zstd_short"))?;
     let mut framed = Vec::with_capacity(4 + frame.len());
     framed.extend_from_slice(&ZSTD_MAGIC);
     framed.extend_from_slice(frame);

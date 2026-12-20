@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The last eight production `unwrap`s (the system-attribute size reads in
+  `dataset.rs` and the length prefixes in the LZ4 and zstd decoders) read their fixed-size
+  fields with `first_chunk` and `split_first_chunk`, so a short buffer is an
+  error and no library code can panic on an unwrap. The LZ4 and zstd prefix
+  lengths no longer add to a constant before bounds checking.
+
+### Added
+
+- The fuzz targets read sparse pool images (only the non-zero 4 KiB blocks), so
+  they can be seeded from the real pool fixtures, and CI now runs each target
+  weekly and on every PR instead of only building it. CI also denies `unwrap`,
+  `expect`, `panic!`, `todo!` and `unreachable!` in library code.
+
 ## [0.1.4] - 2026-10-15
 
 ### Added
