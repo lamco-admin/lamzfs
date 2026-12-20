@@ -27,3 +27,4 @@ AGENTS.md
 **/research-checkpoints/
 
 # NOTE: Cargo.lock is intentionally committed (libraries ship it since Cargo 1.84).
+/fuzz/logs

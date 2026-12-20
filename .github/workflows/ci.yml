@@ -39,6 +39,13 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: no panic sites in library code
+        # Every disk-controlled value reaches this code, and a panic aborts the
+        # boot in a bootloader. Tests are exempt: This lints the library only.
+        run: >
+          cargo clippy --lib --all-features --
+          -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic
+          -D clippy::todo -D clippy::unimplemented -D clippy::unreachable
 
   test:
     runs-on: ubuntu-latest
@@ -91,17 +98,28 @@ jobs:
           tool: cargo-deny
       - run: cargo deny check
 
-  # Build the fuzz harnesses so they cannot bit-rot against the library API.
-  # (Running the fuzzer itself is a manual / scheduled task, not a PR gate.)
+  # lamzfs parses pool structures an attacker controls (a disk in a USB
+  # enclosure), so each target is built and run for a short time, weekly and on
+  # every PR, to surface crashes and out-of-memory aborts. Seeded from the pool
+  # fixtures, because the label and uberblock checksums defeat random input.
   fuzz:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-fuzz
+      - run: ./fuzz/seed-corpus.sh
       # cargo-fuzz 0.13 defaults to the musl target, whose static libc is
-      # incompatible with the sanitizer; build the harness for the gnu host.
-      - run: cargo fuzz build --target x86_64-unknown-linux-gnu
+      # incompatible with the sanitizer; use the gnu host.
+      - name: smoke each fuzz target (60s)
+        run: |
+          for target in $(cargo fuzz list); do
+            echo "::group::fuzz $target"
+            cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -max_total_time=60 -rss_limit_mb=2048 -timeout=10 -max_len=8388608
+            echo "::endgroup::"
+          done

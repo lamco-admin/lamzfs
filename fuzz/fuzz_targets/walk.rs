@@ -5,29 +5,22 @@
 //! read + decompression path). A global budget bounds the work so a malicious
 //! ZAP or dnode tree cannot turn one input into unbounded effort.
 //!
-//! Seed from a real pool for depth (see `fuzz/README.md`).
+//! The input is a sparse image (see `src/lib.rs`), seeded from real pools by
+//! `fuzz/seed-corpus.sh`.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 
-use lamzfs::{BlockRead, EntryKind, PoolMember, Zfs};
-
-struct Mem(Vec<u8>);
-
-impl BlockRead for Mem {
-    type Error = ();
-    fn read_at(&mut self, off: u64, buf: &mut [u8]) -> Result<(), ()> {
-        let off = usize::try_from(off).map_err(|_| ())?;
-        let end = off.checked_add(buf.len()).ok_or(())?;
-        buf.copy_from_slice(self.0.get(off..end).ok_or(())?);
-        Ok(())
-    }
-}
+use lamzfs::{EntryKind, PoolMember, Zfs};
+use lamzfs_fuzz::SparseDevice;
 
 fuzz_target!(|data: &[u8]| {
-    let device_size_bytes = data.len() as u64;
+    let Some(device) = SparseDevice::parse(data) else {
+        return;
+    };
+    let device_size_bytes = device.size();
     let Ok(mut zfs) = Zfs::import(vec![PoolMember {
-        reader: Mem(data.to_vec()),
+        reader: device,
         device_size_bytes,
     }]) else {
         return;

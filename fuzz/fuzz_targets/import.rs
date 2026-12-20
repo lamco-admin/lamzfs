@@ -5,31 +5,24 @@
 //! Import must reject or accept without ever panicking, over-reading, or
 //! looping unboundedly.
 //!
-//! Seed from a real pool for depth (see `fuzz/README.md`): random bytes almost
-//! never satisfy the label magic + nvlist + uberblock checksum, so the mutator
-//! needs a valid base to reach the config and MOS decode.
+//! The input is a sparse image (see `src/lib.rs`), seeded from real pools by
+//! `fuzz/seed-corpus.sh`: random bytes almost never satisfy the label magic +
+//! nvlist + uberblock checksum, so the mutator needs a valid base to reach the
+//! config and MOS decode.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 
-use lamzfs::{BlockRead, PoolMember, Zfs};
-
-struct Mem(Vec<u8>);
-
-impl BlockRead for Mem {
-    type Error = ();
-    fn read_at(&mut self, off: u64, buf: &mut [u8]) -> Result<(), ()> {
-        let off = usize::try_from(off).map_err(|_| ())?;
-        let end = off.checked_add(buf.len()).ok_or(())?;
-        buf.copy_from_slice(self.0.get(off..end).ok_or(())?);
-        Ok(())
-    }
-}
+use lamzfs::{PoolMember, Zfs};
+use lamzfs_fuzz::SparseDevice;
 
 fuzz_target!(|data: &[u8]| {
-    let device_size_bytes = data.len() as u64;
+    let Some(device) = SparseDevice::parse(data) else {
+        return;
+    };
+    let device_size_bytes = device.size();
     let members = vec![PoolMember {
-        reader: Mem(data.to_vec()),
+        reader: device,
         device_size_bytes,
     }];
     let _ = Zfs::import(members);

@@ -24,20 +24,26 @@ cargo +nightly fuzz run path
 ## Seeding (important)
 
 Random bytes almost never satisfy the label magic + nvlist + uberblock checksum,
-so `import`/`walk` need a valid pool image as a seed to reach the interesting
-decode and read code. Decompress a committed fixture into the corpus:
+so `import`/`walk` need a valid pool to reach the interesting decode and read
+code. Their input is a *sparse* image (a size class, then blocks each made of a
+4-byte index and 4 KiB of data; everything else reads as zeros), because a real
+pool is 128 to 256 MiB but only 2 to 5 MiB of it is non-zero. Build the corpus
+from the committed fixtures (needs `zstd` and `python3`):
 
 ```bash
-mkdir -p fuzz/corpus/import fuzz/corpus/walk
-for z in tests/fixtures/single_*.0 tests/fixtures/single_*.0.img; do :; done   # (members are zstd-compressed)
-# Example: seed from the single_lz4 member listed in tests/fixtures/MANIFEST.json
-zstd -d -f tests/fixtures/<member-file> -o fuzz/corpus/import/single_lz4.img
-cp fuzz/corpus/import/single_lz4.img fuzz/corpus/walk/
+fuzz/seed-corpus.sh
 ```
 
-(The exact member filenames are in `tests/fixtures/MANIFEST.json` under each
-fixture's `members` array.) The `path` target takes an `Arbitrary`-derived
-struct, so it does not use raw image seeds.
+Run with a larger input limit than libFuzzer's default: `-- -max_len=8388608`.
+The `path` target takes an `Arbitrary`-derived struct, so it does not use image
+seeds.
+
+## Long campaigns
+
+```bash
+fuzz/campaign.sh <target> <minutes> [workers]   # keeps going past crashes
+fuzz/triage-artifacts.sh [target]                # groups the saved inputs by failure site
+```
 
 ## Artifacts
 
