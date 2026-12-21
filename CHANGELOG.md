@@ -89,6 +89,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   weekly and on every PR instead of only building it. CI also denies `unwrap`,
   `expect`, `panic!`, `todo!` and `unreachable!` in library code.
 
+### Testing
+
+- `tests/make-real-pools.sh` builds the pools the synthetic tests stand in for
+  (RAID-Z1 with multi-MiB files, symlinks in a spill block, a pre-SA dataset,
+  hundreds of datasets with `bootfs`, a directory that lost leaves, dedup) on a
+  machine with the ZFS module, and `tests/real_pools.rs` checks them once the
+  manifest exists. The same checks already run on the installer fixtures.
+
 ## [0.1.4] - 2026-10-15
 
 ### Added
