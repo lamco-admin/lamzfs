@@ -34,6 +34,9 @@ fuzz_target!(|data: &[u8]| {
         }
     }
     let _ = zfs.child_datasets(&[]);
+    // The boot dataset's path, rebuilt from the pool properties and the DSL
+    // directories above it.
+    let _ = zfs.bootfs();
 
     // The root dataset's ZPL root directory.
     let Ok(entries) = zfs.read_dir(&[], &[]) else {
