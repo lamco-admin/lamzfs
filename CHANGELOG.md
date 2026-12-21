@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **RAID-Z1 reads of multi-sector blocks in odd mebibytes.** In every odd
+  mebibyte of the vdev, the parity column and the first data column trade
+  places; the column map kept parity first everywhere, so a block of two or
+  more sectors there failed with `ChecksumMismatch { what: "raidz_unrecoverable" }`
+  (a kernel or initrd of a few megabytes on RAID-Z1 hits it; single-sector
+  blocks are unaffected because their parity equals their data). Degraded reads
+  were wrong in the same blocks. The vectors in the tests are the columns that
+  `zdb -R` returned for 28 blocks across four mebibytes of a RAID-Z1 pool, and
+  `tests/vectors/raidz1-zdb-vectors.py` regenerates them.
+
 ### Changed
 
 - The last eight production `unwrap`s (the system-attribute size reads in

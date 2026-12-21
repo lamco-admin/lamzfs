@@ -30,6 +30,9 @@ const LABEL_RESERVE: u64 = 4 * 1024 * 1024;
 /// in these.
 const SECTOR_SHIFT: u32 = 9;
 
+/// The 1 MiB bit of a DVA offset, which counts 512-byte sectors.
+const ODD_MEBIBYTE_SECTOR_BIT: u64 = 1 << (20 - SECTOR_SHIFT);
+
 /// Largest valid vdev `ashift` (ZFS `ASHIFT_MAX`, 16 → 64 KiB sectors). A config
 /// claiming more is corrupt or hostile; rejecting it keeps the raidz geometry
 /// shifts (`>> (ashift - 9)`, `>> ashift`) below the 64-bit overflow boundary.
@@ -263,6 +266,17 @@ fn raidz_map(
             parity: c < nparity,
         });
     }
+    // Single parity rotates differently in every odd mebibyte of the vdev: The
+    // parity column and the first data column trade places. Both always have
+    // the same size, so only the location moves. Established by comparing the
+    // bytes `zdb -R` returns against the member images (see the vectors in the
+    // tests), not from any source.
+    if nparity == 1 && dva.offset & ODD_MEBIBYTE_SECTOR_BIT != 0 {
+        if let [first, second, ..] = cols.as_mut_slice() {
+            core::mem::swap(&mut first.devidx, &mut second.devidx);
+            core::mem::swap(&mut first.offset, &mut second.offset);
+        }
+    }
     Ok(cols)
 }
 
@@ -455,5 +469,167 @@ mod tests {
         // A sane raidz1 width yields columns with exactly one parity column.
         let cols = raidz_map(&dva, 12, 3, 1, 4096).unwrap();
         assert_eq!(cols.iter().filter(|c| c.parity).count(), 1);
+    }
+
+    type ZdbVector = (u64, usize, (usize, u64), &'static [(usize, u64, usize)]);
+
+    /// RAID-Z1 blocks on a three-member, ashift 12 vdev whose column layout was
+    /// read back with `zdb -R` (`tests/vectors/raidz1-zdb-vectors.py` makes them): The DVA's
+    /// byte offset, the physical size, the slot the parity column occupies
+    /// (member, offset within the member's allocatable space) and each data
+    /// column (member, offset, size) in order. Half of them sit in odd
+    /// mebibytes, where parity and the first data column trade places.
+    #[rustfmt::skip]
+    const ZDB_RAIDZ1_VECTORS: &[ZdbVector] = &[
+    (0x2000000, 0x1000, (2, 11182080), &[(0, 11186176, 4096)]),
+    (0x2042000, 0x2000, (2, 11272192), &[(0, 11276288, 4096), (1, 11276288, 4096)]),
+    (0x2084000, 0x3000, (2, 11362304), &[(0, 11366400, 8192), (1, 11366400, 4096)]),
+    (0x20c3000, 0x5000, (2, 11448320), &[(0, 11452416, 12288), (1, 11452416, 8192)]),
+    (0x2105000, 0x20000, (0, 11542528), &[(2, 11538432, 65536), (1, 11542528, 65536)]),
+    (0x2147000, 0x21000, (0, 11632640), &[(2, 11628544, 69632), (1, 11632640, 65536)]),
+    (0x2186000, 0x4000, (0, 11718656), &[(2, 11714560, 8192), (1, 11718656, 8192)]),
+    (0x2100000, 0x1000, (1, 11534336), &[(0, 11534336, 4096)]),
+    (0x2142000, 0x2000, (1, 11624448), &[(0, 11624448, 4096), (2, 11624448, 4096)]),
+    (0x2184000, 0x3000, (1, 11714560), &[(0, 11714560, 8192), (2, 11714560, 4096)]),
+    (0x21c3000, 0x5000, (1, 11800576), &[(0, 11800576, 12288), (2, 11800576, 8192)]),
+    (0x2205000, 0x20000, (0, 11890688), &[(1, 11890688, 65536), (2, 11890688, 65536)]),
+    (0x2247000, 0x21000, (0, 11980800), &[(1, 11980800, 69632), (2, 11980800, 65536)]),
+    (0x2286000, 0x4000, (0, 12066816), &[(1, 12066816, 8192), (2, 12066816, 8192)]),
+    (0x2200000, 0x1000, (1, 11882496), &[(2, 11882496, 4096)]),
+    (0x2242000, 0x2000, (1, 11972608), &[(2, 11972608, 4096), (0, 11976704, 4096)]),
+    (0x2284000, 0x3000, (1, 12062720), &[(2, 12062720, 8192), (0, 12066816, 4096)]),
+    (0x22c3000, 0x5000, (1, 12148736), &[(2, 12148736, 12288), (0, 12152832, 8192)]),
+    (0x2305000, 0x20000, (2, 12238848), &[(1, 12238848, 65536), (0, 12242944, 65536)]),
+    (0x2347000, 0x21000, (2, 12328960), &[(1, 12328960, 69632), (0, 12333056, 65536)]),
+    (0x2386000, 0x4000, (2, 12414976), &[(1, 12414976, 8192), (0, 12419072, 8192)]),
+    (0x2300000, 0x1000, (0, 12234752), &[(2, 12230656, 4096)]),
+    (0x2342000, 0x2000, (0, 12324864), &[(2, 12320768, 4096), (1, 12324864, 4096)]),
+    (0x2384000, 0x3000, (0, 12414976), &[(2, 12410880, 8192), (1, 12414976, 4096)]),
+    (0x23c3000, 0x5000, (0, 12500992), &[(2, 12496896, 12288), (1, 12500992, 8192)]),
+    (0x2405000, 0x20000, (2, 12587008), &[(0, 12591104, 65536), (1, 12591104, 65536)]),
+    (0x2447000, 0x21000, (2, 12677120), &[(0, 12681216, 69632), (1, 12681216, 65536)]),
+    (0x2486000, 0x4000, (2, 12763136), &[(0, 12767232, 8192), (1, 12767232, 8192)]),
+    ];
+
+    fn zdb_dva(byte_offset: u64) -> Dva {
+        Dva {
+            allocated: 0,
+            offset: byte_offset >> SECTOR_SHIFT,
+            is_gang: false,
+            vdev: 0,
+        }
+    }
+
+    #[test]
+    fn raidz1_columns_match_zdb_in_every_mebibyte() {
+        for &(dva, psize, parity, data) in ZDB_RAIDZ1_VECTORS {
+            let cols = raidz_map(&zdb_dva(dva), 12, 3, 1, psize).unwrap();
+            let got_parity: Vec<_> = cols.iter().filter(|c| c.parity).collect();
+            assert_eq!(got_parity.len(), 1, "{dva:#x}");
+            assert_eq!(
+                (got_parity[0].devidx, got_parity[0].offset),
+                parity,
+                "parity of {dva:#x}"
+            );
+            let got: Vec<_> = cols
+                .iter()
+                .filter(|c| !c.parity)
+                .map(|c| (c.devidx, c.offset, c.size))
+                .collect();
+            assert_eq!(got, data, "data of {dva:#x}");
+        }
+    }
+
+    struct Image(Vec<u8>);
+
+    impl BlockRead for Image {
+        type Error = ();
+
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> core::result::Result<(), ()> {
+            let start = usize::try_from(offset).map_err(|_| ())?;
+            let src = self.0.get(start..start + buf.len()).ok_or(())?;
+            buf.copy_from_slice(src);
+            Ok(())
+        }
+    }
+
+    fn regular_pointer(dva: u64, bytes: &[u8]) -> BlockPointerRegular {
+        use crate::{
+            checksum::{Checksum, Fletcher4, Fletcher4Implementation},
+            phys::{ChecksumType, ChecksumValue, CompressionType, DmuType, EndianOrder},
+        };
+        let words = Fletcher4::new(Fletcher4Implementation::Generic)
+            .unwrap()
+            .hash(bytes, EndianOrder::Little)
+            .unwrap();
+        let sectors = (bytes.len() >> SECTOR_SHIFT) as u32;
+        BlockPointerRegular {
+            checksum_type: ChecksumType::Fletcher4,
+            checksum_value: ChecksumValue { words },
+            compression: CompressionType::Off,
+            dedup: false,
+            dmu: DmuType::None,
+            dvas: [Some(zdb_dva(dva)), None, None],
+            order: EndianOrder::Little,
+            fill_count: 0,
+            level: 0,
+            logical_birth_txg: 0,
+            logical_sectors: sectors,
+            physical_birth_txg: 0,
+            physical_sectors: sectors,
+        }
+    }
+
+    /// Lay each vector's block out on three in-memory members exactly where
+    /// `zdb` found it, with parity in the one slot left over, then read it back
+    /// healthy and with each member missing in turn. The vectors come from
+    /// separate queries, so some overlap; each block is cleared after its reads.
+    #[test]
+    fn raidz1_blocks_read_back_healthy_and_degraded_in_odd_mebibytes() {
+        let mut members: Vec<PoolMember<Image>> = (0..3)
+            .map(|_| PoolMember {
+                reader: Image(vec![0u8; 20 << 20]),
+                device_size_bytes: 20 << 20,
+            })
+            .collect();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for &(dva, psize, parity, data) in ZDB_RAIDZ1_VECTORS {
+            let mut block = Vec::with_capacity(psize);
+            let mut xor = vec![0u8; data[0].2];
+            let mut written = vec![(parity.0, (LABEL_RESERVE + parity.1) as usize, xor.len())];
+            for &(dev, off, size) in data {
+                let col: Vec<u8> = (0..size)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        (seed >> 56) as u8
+                    })
+                    .collect();
+                let start = (LABEL_RESERVE + off) as usize;
+                members[dev].reader.0[start..start + size].copy_from_slice(&col);
+                written.push((dev, start, size));
+                for (x, b) in xor.iter_mut().zip(&col) {
+                    *x ^= b;
+                }
+                block.extend_from_slice(&col);
+            }
+            assert_eq!(block.len(), psize);
+            let start = written[0].1;
+            members[parity.0].reader.0[start..start + xor.len()].copy_from_slice(&xor);
+            let pointer = regular_pointer(dva, &block);
+
+            for missing in [None, Some(0), Some(1), Some(2)] {
+                let children: Vec<Option<usize>> =
+                    (0..3).map(|i| (Some(i) != missing).then_some(i)).collect();
+                let got = raidz1_read(&mut members, &children, 12, None, &pointer, psize, psize);
+                assert_eq!(
+                    got.as_deref(),
+                    Ok(block.as_slice()),
+                    "{dva:#x}, member {missing:?} missing"
+                );
+            }
+            for (dev, start, size) in written {
+                members[dev].reader.0[start..start + size].fill(0);
+            }
+        }
     }
 }
