@@ -24,6 +24,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   offset near the top of the range overflowed the column offset arithmetic,
   which panics where overflow checks are on and wraps silently where they
   aren't; the column map now refuses it with `Inconsistent("raidz_geom")`.
+- **Large directories.** A fat-ZAP listing stopped at the first block ID that
+  read as a hole, so every entry in a later leaf vanished with no error (and a
+  path lookup reported the file as not found). A freed leaf leaves such a hole.
+  The walk now covers every block ID up to the dnode's last, up to 65,536.
+- **Memory a crafted directory can claim.** Every entry of a leaf could claim
+  a huge name and value over one shared chunk chain. One 128 KiB block cost
+  275 MiB. A name is now at most 1,024 bytes, a value at most 64 KiB, the
+  names and values of one listing at most 32 MiB, and a listing at most
+  262,144 entries (one leaf pointed to from many block IDs listed its entries
+  once per ID). Past a limit the listing is `Inconsistent` with the token
+  `zap_entry_size`, `zap_bytes_cap` or `zap_entries_cap`. Buffers are
+  allocated fallibly, so running out is `OutOfMemory` and not an abort.
 
 ### Changed
 

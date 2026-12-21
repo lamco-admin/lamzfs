@@ -24,8 +24,22 @@ const ZAP_FAT_HEADER: u64 = 0x8000_0000_0000_0001;
 /// `u16` hash table, then 24-byte chunks.
 const ZAP_LEAF_HEADER_SIZE: usize = 48;
 const ZAP_LEAF_CHUNK_SIZE: usize = 24;
-/// Upper bound on leaf blocks scanned in one fat ZAP (denial-of-boot guard).
-const MAX_ZAP_LEAF_BLOCKS: u64 = 1 << 20;
+/// Upper bound on block IDs scanned in one fat ZAP (denial-of-boot guard). Every
+/// probe of a hole re-reads an indirect block, so this bounds the time as well
+/// as the memory; 65,536 leaves hold well over the entry cap below.
+const MAX_ZAP_LEAF_BLOCKS: u64 = 1 << 16;
+/// Upper bound on the entries one fat ZAP may list. Leaf blocks can alias (one
+/// block pointed to from many IDs), so the block cap alone doesn't bound this.
+const MAX_ZAP_ENTRIES: usize = 1 << 18;
+/// Longest entry name: 1023 bytes (`longname`) and the terminating NUL.
+const MAX_ZAP_NAME_BYTES: usize = 1024;
+/// Longest entry value, in bytes (`value_int_size * value_length`). The
+/// largest one this reader looks up is the 32-byte checksum salt.
+const MAX_ZAP_VALUE_BYTES: usize = 64 * 1024;
+/// Upper bound on the declared name and value bytes of all entries listed from
+/// one fat ZAP. A leaf can make every entry claim the same long chunk chain, so
+/// a single 128 KiB block otherwise costs hundreds of megabytes.
+const MAX_ZAP_BYTES: usize = 32 * 1024 * 1024;
 
 /// On-disk dnode slot size; object `n`'s dnode starts at byte `n * 512` of the
 /// dnode array (the object set's meta-dnode data). A large dnode
@@ -298,17 +312,27 @@ fn fat_entries_raw<R: BlockRead>(
     let nchunks = (dbsz - chunk_base) / ZAP_LEAF_CHUNK_SIZE;
 
     let mut out = Vec::new();
-    let mut blkid = 1u64;
-    while blkid < MAX_ZAP_LEAF_BLOCKS {
+    let mut budget = LeafBudget::default();
+    // A freed leaf leaves a hole (`zap_shrink_enabled` collapses empty ones), so
+    // a hole doesn't end the directory: Walk to the last block ID the dnode
+    // declares.
+    let last = zap_dnode.max_block_id.min(MAX_ZAP_LEAF_BLOCKS - 1);
+    for blkid in 1..=last {
         let Some(block) = read_dnode_block(members, topo, zap_dnode, blkid, order)? else {
-            break;
+            continue;
         };
         if block_type(&block, order) == Some(ZapLeafHeader::BLOCK_TYPE) {
-            collect_leaf(&block, chunk_base, nchunks, order, &mut out)?;
+            collect_leaf(&block, chunk_base, nchunks, order, &mut budget, &mut out)?;
         }
-        blkid += 1;
     }
     Ok(out)
+}
+
+/// What one fat-ZAP listing has taken so far.
+#[derive(Default)]
+struct LeafBudget {
+    entries: usize,
+    bytes: usize,
 }
 
 /// Reassemble every entry of one fat-ZAP leaf block into `out`.
@@ -317,10 +341,15 @@ fn collect_leaf(
     chunk_base: usize,
     nchunks: usize,
     order: EndianOrder,
+    budget: &mut LeafBudget,
     out: &mut Vec<(String, Vec<u8>)>,
 ) -> Result<()> {
     let bad = || Error::Inconsistent {
         token: "zap_leaf_chunk",
+        where_: Location::Zap { obj: 0 },
+    };
+    let too_big = |token| Error::Inconsistent {
+        token,
         where_: Location::Zap { obj: 0 },
     };
     for ci in 0..nchunks {
@@ -331,12 +360,25 @@ fn collect_leaf(
         }
         let entry =
             with_decoder(chunk, order, ZapLeafChunkEntry::from_decoder).map_err(|_| bad())?;
+        let name_len = usize::from(entry.name_length);
+        let value_len = usize::from(entry.value_int_size) * usize::from(entry.value_length);
+        if name_len > MAX_ZAP_NAME_BYTES || value_len > MAX_ZAP_VALUE_BYTES {
+            return Err(too_big("zap_entry_size"));
+        }
+        budget.entries += 1;
+        budget.bytes += name_len + value_len;
+        if budget.entries > MAX_ZAP_ENTRIES {
+            return Err(too_big("zap_entries_cap"));
+        }
+        if budget.bytes > MAX_ZAP_BYTES {
+            return Err(too_big("zap_bytes_cap"));
+        }
         let name_bytes = collect_chunks(
             block,
             chunk_base,
             nchunks,
             entry.name_chunk,
-            entry.name_length as usize,
+            name_len,
             order,
         )?;
         let name_end = name_bytes
@@ -345,7 +387,6 @@ fn collect_leaf(
             .unwrap_or(name_bytes.len());
         let name = alloc::string::String::from_utf8_lossy(&name_bytes[..name_end]).into_owned();
 
-        let value_len = entry.value_int_size as usize * entry.value_length as usize;
         let value_bytes = collect_chunks(
             block,
             chunk_base,
@@ -354,6 +395,9 @@ fn collect_leaf(
             value_len,
             order,
         )?;
+        out.try_reserve(1).map_err(|_| Error::OutOfMemory {
+            site: "zap_entries",
+        })?;
         out.push((name, value_bytes));
     }
     Ok(())
@@ -376,7 +420,9 @@ fn collect_chunks(
     // chain can yield at most `nchunks * data_per_chunk` bytes, so reserve the
     // smaller of the two rather than trust a declared multi-MiB length.
     let cap = length.min(nchunks.saturating_mul(ZapLeafChunkData::ZAP_LEAF_DATA_SIZE));
-    let mut out = Vec::with_capacity(cap);
+    let mut out = Vec::new();
+    out.try_reserve_exact(cap)
+        .map_err(|_| Error::OutOfMemory { site: "zap_chunks" })?;
     let mut next = Some(start);
     let mut guard = 0usize;
     while out.len() < length {
@@ -455,6 +501,214 @@ mod tests {
         let pointer = SyntheticPool::embedded_pointer(&vec![0u8; len], 13, len);
         let (members, topo) = SyntheticPool::new().single_vdev();
         (members, topo, dnode(13, &[pointer], 1, 14, 1, 0))
+    }
+
+    /// A fat-ZAP leaf block under construction.
+    struct Leaf {
+        block: Vec<u8>,
+        base: usize,
+        next: usize,
+    }
+
+    impl Leaf {
+        fn new(block_size: usize) -> Self {
+            let mut block = vec![0u8; block_size];
+            block[..8].copy_from_slice(&ZapLeafHeader::BLOCK_TYPE.to_le_bytes());
+            let base = ZAP_LEAF_HEADER_SIZE + (1usize << (block_size.trailing_zeros() - 5)) * 2;
+            Self {
+                block,
+                base,
+                next: 0,
+            }
+        }
+
+        fn chunk(&mut self) -> (usize, usize) {
+            let index = self.next;
+            self.next += 1;
+            (index, self.base + index * ZAP_LEAF_CHUNK_SIZE)
+        }
+
+        /// A chain of data chunks holding `len` bytes; returns its first chunk.
+        fn array(&mut self, data: &[u8], len: usize) -> u16 {
+            let count = len.div_ceil(21).max(1);
+            let first = self.next;
+            for j in 0..count {
+                let (index, at) = self.chunk();
+                self.block[at] = 251;
+                let from = (j * 21).min(data.len());
+                let to = ((j + 1) * 21).min(data.len());
+                self.block[at + 1..at + 1 + (to - from)].copy_from_slice(&data[from..to]);
+                let next = if j + 1 == count {
+                    0xffff
+                } else {
+                    index as u16 + 1
+                };
+                self.block[at + 22..at + 24].copy_from_slice(&next.to_le_bytes());
+            }
+            first as u16
+        }
+
+        fn entry(&mut self, name: (u16, usize), value: (u16, u8, usize)) {
+            let (_, at) = self.chunk();
+            self.block[at] = 252;
+            self.block[at + 1] = value.1;
+            self.block[at + 2..at + 4].copy_from_slice(&0xffffu16.to_le_bytes());
+            self.block[at + 4..at + 6].copy_from_slice(&name.0.to_le_bytes());
+            self.block[at + 6..at + 8].copy_from_slice(&(name.1 as u16).to_le_bytes());
+            self.block[at + 8..at + 10].copy_from_slice(&value.0.to_le_bytes());
+            self.block[at + 10..at + 12].copy_from_slice(&(value.2 as u16).to_le_bytes());
+        }
+
+        /// An entry with a short name and an 8-byte big-endian value.
+        fn number(&mut self, name: &str, value: u64) {
+            let name_chunk = self.array(name.as_bytes(), name.len() + 1);
+            let value_chunk = self.array(&value.to_be_bytes(), 8);
+            self.entry((name_chunk, name.len() + 1), (value_chunk, 8, 1));
+        }
+    }
+
+    const FAT_BLOCK: usize = 16 * 1024;
+
+    fn fat_header(size: usize) -> Vec<u8> {
+        let mut block = vec![0u8; size];
+        block[..8].copy_from_slice(&ZAP_FAT_HEADER.to_le_bytes());
+        block
+    }
+
+    /// A fat ZAP whose block `n` is `blocks[n]` (`None` is a hole), reached
+    /// through one level of indirection with `1 << (indirect_shift - 7)` slots.
+    fn fat_zap(
+        blocks: &[Option<Vec<u8>>],
+        indirect_shift: u8,
+    ) -> (
+        Vec<PoolMember<crate::synthetic_pool::Image>>,
+        Topology,
+        Dnode,
+    ) {
+        let mut pool = SyntheticPool::new();
+        let mut indirect = Vec::new();
+        for block in blocks {
+            indirect.extend(match block {
+                Some(data) => pool.block_pointer(data, 13, 0),
+                None => vec![0u8; 128],
+            });
+        }
+        let top = pool.block_pointer(&indirect, 13, 1);
+        let block_sectors = (blocks[0].as_ref().unwrap().len() / 512) as u16;
+        let zap = dnode(
+            13,
+            &[top],
+            2,
+            indirect_shift,
+            block_sectors,
+            blocks.len() as u64 - 1,
+        );
+        let (members, topo) = pool.single_vdev();
+        (members, topo, zap)
+    }
+
+    fn names(entries: Vec<(String, u64)>) -> Vec<String> {
+        entries.into_iter().map(|(name, _)| name).collect()
+    }
+
+    #[test]
+    fn entries_after_a_freed_leaf_are_still_listed() {
+        let mut first = Leaf::new(FAT_BLOCK);
+        first.number("early", 1);
+        let mut last = Leaf::new(FAT_BLOCK);
+        last.number("late", 2);
+        let blocks = [
+            Some(fat_header(FAT_BLOCK)),
+            Some(first.block),
+            None,
+            Some(last.block),
+        ];
+        let (mut members, topo, zap) = fat_zap(&blocks, 14);
+        let listed = zap_entries(&mut members, &topo, &zap, LITTLE).unwrap();
+        assert_eq!(names(listed.clone()), ["early", "late"]);
+        assert_eq!(listed[1].1, 2);
+        let found = zap_lookup_bytes(&mut members, &topo, &zap, "late", LITTLE).unwrap();
+        assert_eq!(found, Some(2u64.to_be_bytes().to_vec()));
+    }
+
+    #[test]
+    fn a_name_longer_than_any_real_one_is_refused() {
+        let mut leaf = Leaf::new(FAT_BLOCK);
+        let name = leaf.array(b"x", 3000);
+        let value = leaf.array(&1u64.to_be_bytes(), 8);
+        leaf.entry((name, 3000), (value, 8, 1));
+        let blocks = [Some(fat_header(FAT_BLOCK)), Some(leaf.block)];
+        let (mut members, topo, zap) = fat_zap(&blocks, 14);
+        let got = zap_entries(&mut members, &topo, &zap, LITTLE).map(|listed| listed.len());
+        assert!(
+            matches!(
+                got,
+                Err(Error::Inconsistent {
+                    token: "zap_entry_size",
+                    ..
+                })
+            ),
+            "{got:?}"
+        );
+    }
+
+    /// Entries sharing one name and one value chain, 2,700 of them over a
+    /// 128 KiB block, each claiming 50 KB: Which is 135 MB for one block.
+    #[test]
+    fn one_leaf_cannot_claim_hundreds_of_megabytes() {
+        const SIZE: usize = 128 * 1024;
+        let mut leaf = Leaf::new(SIZE);
+        let name = leaf.array(b"a", 1);
+        let value = leaf.array(b"v", 50_400);
+        for _ in 0..2_700 {
+            leaf.entry((name, 1), (value, 1, 50_400));
+        }
+        let blocks = [Some(fat_header(SIZE)), Some(leaf.block)];
+        let (mut members, topo, zap) = fat_zap(&blocks, 14);
+        let got = zap_entries(&mut members, &topo, &zap, LITTLE).map(|listed| listed.len());
+        assert!(
+            matches!(
+                got,
+                Err(Error::Inconsistent {
+                    token: "zap_bytes_cap",
+                    ..
+                })
+            ),
+            "{got:?}"
+        );
+    }
+
+    /// One leaf pointed to by a thousand block IDs lists its entries a
+    /// thousand times over.
+    #[test]
+    fn a_leaf_referenced_many_times_cannot_list_without_end() {
+        let mut leaf = Leaf::new(FAT_BLOCK);
+        let name = leaf.array(b"a", 1);
+        let value = leaf.array(&1u64.to_be_bytes(), 8);
+        while leaf.next < 636 {
+            leaf.entry((name, 1), (value, 8, 1));
+        }
+        let mut pool = SyntheticPool::new();
+        let header = pool.block_pointer(&fat_header(FAT_BLOCK), 13, 0);
+        let shared = pool.block_pointer(&leaf.block, 13, 0);
+        let mut indirect = header;
+        for _ in 0..1_000 {
+            indirect.extend(&shared);
+        }
+        let top = pool.block_pointer(&indirect, 13, 1);
+        let zap = dnode(13, &[top], 2, 17, (FAT_BLOCK / 512) as u16, 1_000);
+        let (mut members, topo) = pool.single_vdev();
+        let got = zap_entries(&mut members, &topo, &zap, LITTLE).map(|listed| listed.len());
+        assert!(
+            matches!(
+                got,
+                Err(Error::Inconsistent {
+                    token: "zap_entries_cap",
+                    ..
+                })
+            ),
+            "{got:?}"
+        );
     }
 
     #[test]
