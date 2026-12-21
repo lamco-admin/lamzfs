@@ -36,6 +36,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   once per ID). Past a limit the listing is `Inconsistent` with the token
   `zap_entry_size`, `zap_bytes_cap` or `zap_entries_cap`. Buffers are
   allocated fallibly, so running out is `OutOfMemory` and not an abort.
+- **Import trusted one label of one member.** The pool config came from the
+  first label of the first member only, so a zeroed or overwritten first label
+  (a partition table or boot block written over it) failed an otherwise sound
+  pool with `BadLabel(BadChecksum)`, and a mirror member whose first label was
+  bad wasn't found. Import and `peek_pool_id` now read all four labels of
+  every member, take the config with the highest `txg`, and find a member by
+  its GUID in any of its labels.
+- **A destroyed pool was imported.** The label's `state` was never read, so
+  devices of a pool the owner had destroyed offered their old kernel. A pool
+  whose newest config says destroyed now fails with `Unsupported("pool_destroyed")`
+  from `Zfs::import` and `peek_pool_id`. An exported pool still imports.
 
 ### Changed
 

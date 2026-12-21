@@ -14,12 +14,9 @@ use crate::{
     walk::{read_object_dnode, read_objset, zap_entries, zap_lookup, zap_lookup_bytes},
 };
 
-/// Byte offset of the L0 NvPairs region from the start of a leaf device:
-/// blank (8 KiB) + boot header (8 KiB).
+/// Byte offset of the NvPairs region within a label: blank (8 KiB) + boot header
+/// (8 KiB).
 const L0_NVPAIRS_BYTE: u64 = 16 * 1024;
-/// Same, in sectors — the label checksum (`label_verify`) takes a *sector*
-/// offset and shifts it internally, so the verify calls pass sectors, not bytes.
-const L0_NVPAIRS_SECTOR: u64 = L0_NVPAIRS_BYTE >> 9;
 /// Size of one vdev label; a leaf carries four, two at each end.
 const LABEL_SIZE: u64 = 256 * 1024;
 /// Offset of the uberblock array within a label (after blank + boot header +
@@ -60,18 +57,17 @@ pub(crate) fn peek_pool_id<R: BlockRead>(member: &mut PoolMember<R>) -> Result<(
         token: "sha_init",
         where_: Location::Uberblock,
     })?;
-    let buf = read_nvpairs(member, &mut sha)?;
-    let nvp = LabelNvPairs::from_bytes(&buf, L0_NVPAIRS_SECTOR, &mut sha)
-        .map_err(|_| Error::BadLabel(LabelReason::BadChecksum))?;
+    let payload = pool_config(core::slice::from_mut(member), &mut sha)?;
     let config =
-        NvList::from_bytes(nvp.payload).map_err(|_| Error::BadLabel(LabelReason::BadMagic))?;
+        NvList::from_bytes(&payload).map_err(|_| Error::BadLabel(LabelReason::BadMagic))?;
     let guid = nv_u64(&config, "pool_guid")?;
     let name = nv_str(&config, "name")?.into();
     Ok((guid, name))
 }
 
-/// Import the pool from its member device(s): decode member 0's config nvlist,
-/// build the topology, and select the active uberblock.
+/// Import the pool from its member device(s): decode the newest config nvlist
+/// any member's labels hold, build the topology, and select the active
+/// uberblock.
 pub(crate) fn import<R: BlockRead>(members: &mut [PoolMember<R>]) -> Result<ImportedPool> {
     if members.is_empty() {
         return Err(Error::BadLabel(LabelReason::NoLabels));
@@ -81,14 +77,12 @@ pub(crate) fn import<R: BlockRead>(members: &mut [PoolMember<R>]) -> Result<Impo
         where_: Location::Uberblock,
     })?;
 
-    // Decode member 0's config nvlist into owned values (the borrow of the label
+    // Decode the pool's config nvlist into owned values (the borrow of the label
     // buffer ends with this block).
     let (pool_guid, pool_name, ashift, mut topology) = {
-        let buf = read_nvpairs(&mut members[0], &mut sha)?;
-        let nvp = LabelNvPairs::from_bytes(&buf, L0_NVPAIRS_SECTOR, &mut sha)
-            .map_err(|_| Error::BadLabel(LabelReason::BadChecksum))?;
+        let payload = pool_config(members, &mut sha)?;
         let config =
-            NvList::from_bytes(nvp.payload).map_err(|_| Error::BadLabel(LabelReason::BadMagic))?;
+            NvList::from_bytes(&payload).map_err(|_| Error::BadLabel(LabelReason::BadMagic))?;
 
         let pool_guid = nv_u64(&config, "pool_guid")?;
         let pool_name = nv_str(&config, "name")?.into();
@@ -141,17 +135,81 @@ pub(crate) fn import<R: BlockRead>(members: &mut [PoolMember<R>]) -> Result<Impo
     })
 }
 
-/// Read member 0's L0 NvPairs region (112 KiB at [`L0_NVPAIRS_BYTE`]).
-fn read_nvpairs<R: BlockRead>(member: &mut PoolMember<R>, _sha: &mut Sha256) -> Result<Vec<u8>> {
-    let mut buf = vec![0u8; LabelNvPairs::SIZE];
-    read_exact(
-        &mut member.reader,
-        L0_NVPAIRS_BYTE,
-        &mut buf,
-        0,
-        "io_nvpairs",
-    )?;
-    Ok(buf)
+/// `POOL_STATE_DESTROYED` in a label's `state`: `zpool destroy` marks every
+/// label, and the devices may since have been reused.
+const POOL_STATE_DESTROYED: u64 = 2;
+
+/// Every label of `member` whose config nvlist verifies, as its payload bytes, in
+/// label order (L0, L1, then the two at the end of the device). Also the first
+/// error met, for the caller to report when no label verifies. A label is
+/// skipped, not fatal: Any one of the four can be overwritten by a partition
+/// table, a boot block or a crash mid-update.
+fn read_config_labels<R: BlockRead>(
+    member: &mut PoolMember<R>,
+    sha: &mut Sha256,
+) -> (Vec<Vec<u8>>, Option<Error>) {
+    let mut found = Vec::new();
+    let mut first_error = None;
+    for label in label_offsets(member.device_size_bytes) {
+        let at = label + L0_NVPAIRS_BYTE;
+        let mut buf = vec![0u8; LabelNvPairs::SIZE];
+        let verdict =
+            read_exact(&mut member.reader, at, &mut buf, 0, "io_nvpairs").and_then(|()| {
+                // The checksum is seeded with the region's sector offset.
+                let nvp = LabelNvPairs::from_bytes(&buf, at >> 9, sha)
+                    .map_err(|_| Error::BadLabel(LabelReason::BadChecksum))?;
+                NvList::from_bytes(nvp.payload)
+                    .map_err(|_| Error::BadLabel(LabelReason::BadMagic))?;
+                Ok(nvp.payload.to_vec())
+            });
+        match verdict {
+            Ok(payload) => found.push(payload),
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    (found, first_error)
+}
+
+/// The pool's config: of every verifying label on every member, the one with the
+/// highest `txg` (the earliest wins a tie, but a destroyed one wins it over a
+/// live one). Labels of another pool than the first one found are ignored. A
+/// pool whose newest config says destroyed isn't imported.
+fn pool_config<R: BlockRead>(members: &mut [PoolMember<R>], sha: &mut Sha256) -> Result<Vec<u8>> {
+    let mut first_error = None;
+    let mut pool = None;
+    let mut best: Option<((u64, bool), Vec<u8>)> = None;
+    for member in members.iter_mut() {
+        let (labels, error) = read_config_labels(member, sha);
+        if first_error.is_none() {
+            first_error = error;
+        }
+        for payload in labels {
+            let Ok(config) = NvList::from_bytes(&payload) else {
+                continue;
+            };
+            let Ok(guid) = nv_u64(&config, "pool_guid") else {
+                continue;
+            };
+            if *pool.get_or_insert(guid) != guid {
+                continue;
+            }
+            let txg = nv_u64(&config, "txg").unwrap_or(0);
+            let destroyed = nv_u64(&config, "state").is_ok_and(|s| s == POOL_STATE_DESTROYED);
+            if best
+                .as_ref()
+                .is_none_or(|(rank, _)| (txg, destroyed) > *rank)
+            {
+                best = Some(((txg, destroyed), payload));
+            }
+        }
+    }
+    match best {
+        Some(((_, true), _)) => Err(Error::Unsupported("pool_destroyed")),
+        Some((_, payload)) => Ok(payload),
+        None => Err(first_error.unwrap_or(Error::BadLabel(LabelReason::NoLabels))),
+    }
 }
 
 /// Build the topology from the config `vdev_tree`. v0.1: single leaf or mirror;
@@ -227,21 +285,20 @@ fn nv_child_guids(vtree: &NvList<'_>) -> Result<Vec<u64>> {
     Ok(out)
 }
 
-/// Find the member whose label's top-level `guid` equals `guid`.
+/// Find the member whose label's top-level `guid` equals `guid`, whichever of
+/// its four labels is readable.
 fn find_member_by_guid<R: BlockRead>(
     members: &mut [PoolMember<R>],
     guid: u64,
     sha: &mut Sha256,
 ) -> Result<usize> {
     for (i, member) in members.iter_mut().enumerate() {
-        let buf = read_nvpairs(member, sha)?;
-        let Ok(nvp) = LabelNvPairs::from_bytes(&buf, L0_NVPAIRS_SECTOR, sha) else {
-            continue;
-        };
-        let Ok(config) = NvList::from_bytes(nvp.payload) else {
-            continue;
-        };
-        if nv_u64(&config, "guid").is_ok_and(|g| g == guid) {
+        let (labels, _) = read_config_labels(member, sha);
+        let matches = labels.iter().any(|payload| {
+            NvList::from_bytes(payload)
+                .is_ok_and(|config| nv_u64(&config, "guid").is_ok_and(|g| g == guid))
+        });
+        if matches {
             return Ok(i);
         }
     }
@@ -521,5 +578,170 @@ mod tests {
         // Unknown or tiny devices: The front two only.
         assert_eq!(label_offsets(0), [0, LABEL_SIZE]);
         assert_eq!(label_offsets(3 * LABEL_SIZE), [0, LABEL_SIZE]);
+    }
+
+    /// The label tests damage the committed fixtures, whose metadata is
+    /// LZ4-compressed.
+    #[cfg(feature = "lz4")]
+    mod fixture_labels {
+        use super::*;
+        use crate::synthetic_pool::Image;
+
+        fn fixture_member(name: &str) -> PoolMember<Image> {
+            use std::io::Read as _;
+            let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+            let raw = std::fs::read(path).unwrap();
+            let mut decoder = ruzstd::decoding::StreamingDecoder::new(raw.as_slice()).unwrap();
+            let mut image = Vec::new();
+            decoder.read_to_end(&mut image).unwrap();
+            let device_size_bytes = image.len() as u64;
+            PoolMember {
+                reader: Image(image),
+                device_size_bytes,
+            }
+        }
+
+        fn label_nvpairs_at(member: &PoolMember<Image>, label: usize) -> usize {
+            label_offsets(member.device_size_bytes)[label] as usize + L0_NVPAIRS_BYTE as usize
+        }
+
+        fn wipe_label(member: &mut PoolMember<Image>, label: usize) {
+            let at = label_nvpairs_at(member, label);
+            member.reader.0[at..at + LabelNvPairs::SIZE].fill(0);
+        }
+
+        /// Rewrite the config of one label with `edit` and checksum it again.
+        fn edit_label(member: &mut PoolMember<Image>, label: usize, edit: impl FnOnce(&mut [u8])) {
+            let at = label_nvpairs_at(member, label);
+            let region = &mut member.reader.0[at..at + LabelNvPairs::SIZE];
+            let mut payload = region[..LabelNvPairs::SIZE - 40].to_vec();
+            edit(&mut payload);
+            let mut sha = Sha256::new(Sha256Implementation::Generic).unwrap();
+            LabelNvPairs { payload: &payload }
+                .to_bytes(region, (at >> 9) as u64, &mut sha, EndianOrder::Big)
+                .unwrap();
+        }
+
+        /// Overwrite the `u64` that follows the name `key` in an XDR nvlist.
+        fn set_u64(payload: &mut [u8], key: &str, value: u64) {
+            let mut needle = (key.len() as u32).to_be_bytes().to_vec();
+            needle.extend(key.as_bytes());
+            needle.resize(needle.len().next_multiple_of(4), 0);
+            needle.extend(8u32.to_be_bytes()); // data type: uint64
+            needle.extend(1u32.to_be_bytes()); // one element
+            let at = payload
+                .windows(needle.len())
+                .position(|w| w == needle.as_slice())
+                .unwrap()
+                + needle.len();
+            payload[at..at + 8].copy_from_slice(&value.to_be_bytes());
+        }
+
+        fn import_name(members: Vec<PoolMember<Image>>) -> Result<String> {
+            let mut members = members;
+            import(&mut members).map(|pool| pool.pool_name)
+        }
+
+        #[test]
+        fn a_damaged_first_label_does_not_stop_the_import() {
+            let mut member = fixture_member("single_lz4.0.img.zst");
+            wipe_label(&mut member, 0);
+            assert_eq!(import_name(vec![member]).unwrap(), "lamzt_single_lz4");
+        }
+
+        #[test]
+        fn the_labels_at_the_end_of_the_device_are_read_when_the_front_ones_are_gone() {
+            let mut member = fixture_member("single_lz4.0.img.zst");
+            wipe_label(&mut member, 0);
+            wipe_label(&mut member, 1);
+            assert_eq!(import_name(vec![member]).unwrap(), "lamzt_single_lz4");
+        }
+
+        #[test]
+        fn a_device_with_no_readable_label_is_a_label_error() {
+            let mut member = fixture_member("single_lz4.0.img.zst");
+            for label in 0..4 {
+                wipe_label(&mut member, label);
+            }
+            assert!(matches!(import_name(vec![member]), Err(Error::BadLabel(_))));
+        }
+
+        #[test]
+        fn mirror_members_are_found_by_any_of_their_labels() {
+            let mut members = vec![
+                fixture_member("mirror_lz4.0.img.zst"),
+                fixture_member("mirror_lz4.1.img.zst"),
+            ];
+            for member in &mut members {
+                wipe_label(member, 0);
+            }
+            assert!(import_name(members).is_ok());
+        }
+
+        #[test]
+        fn the_newest_label_decides_the_pool_config() {
+            let rename = |payload: &mut [u8]| {
+                let at = payload
+                    .windows(16)
+                    .position(|w| w == b"lamzt_single_lz4")
+                    .unwrap();
+                payload[at + 15] = b'X';
+            };
+            let txg_of = |payload: &[u8]| {
+                let config = NvList::from_bytes(payload).unwrap();
+                nv_u64(&config, "txg").unwrap()
+            };
+            let mut member = fixture_member("single_lz4.0.img.zst");
+            let txg = {
+                let at = label_nvpairs_at(&member, 0);
+                txg_of(&member.reader.0[at..at + LabelNvPairs::SIZE - 40])
+            };
+            // An older renamed label loses to the three current ones.
+            edit_label(&mut member, 0, |p| {
+                rename(p);
+                set_u64(p, "txg", txg - 1);
+            });
+            assert_eq!(import_name(vec![member]).unwrap(), "lamzt_single_lz4");
+            // A newer one wins.
+            let mut member = fixture_member("single_lz4.0.img.zst");
+            edit_label(&mut member, 0, |p| {
+                rename(p);
+                set_u64(p, "txg", txg + 1);
+            });
+            assert_eq!(import_name(vec![member]).unwrap(), "lamzt_single_lzX");
+        }
+
+        #[test]
+        fn a_destroyed_pool_is_not_imported_but_an_exported_one_is() {
+            let relabel = |state: u64| {
+                let mut member = fixture_member("single_lz4.0.img.zst");
+                for label in 0..4 {
+                    edit_label(&mut member, label, |p| set_u64(p, "state", state));
+                }
+                member
+            };
+            assert!(matches!(
+                import_name(vec![relabel(POOL_STATE_DESTROYED)]),
+                Err(Error::Unsupported("pool_destroyed"))
+            ));
+            assert!(matches!(
+                peek_pool_id(&mut relabel(POOL_STATE_DESTROYED)),
+                Err(Error::Unsupported("pool_destroyed"))
+            ));
+            assert_eq!(import_name(vec![relabel(1)]).unwrap(), "lamzt_single_lz4");
+            assert_eq!(peek_pool_id(&mut relabel(0)).unwrap().1, "lamzt_single_lz4");
+        }
+
+        #[test]
+        fn one_label_marked_destroyed_at_the_newest_txg_refuses_the_pool() {
+            let mut member = fixture_member("single_lz4.0.img.zst");
+            edit_label(&mut member, 1, |p| {
+                set_u64(p, "state", POOL_STATE_DESTROYED);
+            });
+            assert!(matches!(
+                import_name(vec![member]),
+                Err(Error::Unsupported("pool_destroyed"))
+            ));
+        }
     }
 }
