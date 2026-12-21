@@ -206,7 +206,10 @@ pub(crate) fn zap_entries<R: BlockRead>(
             token: "zap_empty",
             where_: Location::Zap { obj: 0 },
         })?;
-    let bt = block_type(&block0, order);
+    let bt = block_type(&block0, order).ok_or(Error::Inconsistent {
+        token: "zap_short",
+        where_: Location::Zap { obj: 0 },
+    })?;
     if bt == ZAP_MICRO {
         micro_entries(&block0, order)
     } else if bt == ZAP_FAT_HEADER {
@@ -219,14 +222,14 @@ pub(crate) fn zap_entries<R: BlockRead>(
     }
 }
 
-/// First `u64` of a block, in the pool byte order.
-fn block_type(block: &[u8], order: EndianOrder) -> u64 {
-    let mut b = [0u8; 8];
-    b.copy_from_slice(&block[..8]);
-    match order {
+/// First `u64` of a block, in the pool byte order; `None` for a block too
+/// short to hold one (an embedded block pointer can declare 4 bytes).
+fn block_type(block: &[u8], order: EndianOrder) -> Option<u64> {
+    let b = *block.first_chunk::<8>()?;
+    Some(match order {
         EndianOrder::Big => u64::from_be_bytes(b),
         EndianOrder::Little => u64::from_le_bytes(b),
-    }
+    })
 }
 
 /// Decode every entry of a single micro-ZAP block.
@@ -300,7 +303,7 @@ fn fat_entries_raw<R: BlockRead>(
         let Some(block) = read_dnode_block(members, topo, zap_dnode, blkid, order)? else {
             break;
         };
-        if block.len() >= 8 && block_type(&block, order) == ZapLeafHeader::BLOCK_TYPE {
+        if block_type(&block, order) == Some(ZapLeafHeader::BLOCK_TYPE) {
             collect_leaf(&block, chunk_base, nchunks, order, &mut out)?;
         }
         blkid += 1;
@@ -410,7 +413,7 @@ pub(crate) fn zap_lookup_bytes<R: BlockRead>(
             token: "zap_empty",
             where_: Location::Zap { obj: 0 },
         })?;
-    if dbsz != 0 && block_type(&block0, order) == ZAP_FAT_HEADER {
+    if dbsz != 0 && block_type(&block0, order) == Some(ZAP_FAT_HEADER) {
         return Ok(fat_entries_raw(members, topo, zap_dnode, dbsz, order)?
             .into_iter()
             .find(|(n, _)| n == name)
@@ -431,4 +434,41 @@ pub(crate) fn zap_lookup<R: BlockRead>(
         .into_iter()
         .find(|(n, _)| n == name)
         .map(|(_, v)| v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::synthetic_pool::{dnode, SyntheticPool};
+
+    const LITTLE: EndianOrder = EndianOrder::Little;
+
+    /// A ZAP object whose only block is an embedded pointer declaring `len`
+    /// bytes.
+    fn zap_with_embedded_block(
+        len: usize,
+    ) -> (
+        Vec<PoolMember<crate::synthetic_pool::Image>>,
+        Topology,
+        Dnode,
+    ) {
+        let pointer = SyntheticPool::embedded_pointer(&vec![0u8; len], 13, len);
+        let (members, topo) = SyntheticPool::new().single_vdev();
+        (members, topo, dnode(13, &[pointer], 1, 14, 1, 0))
+    }
+
+    #[test]
+    fn zap_block_shorter_than_a_block_type_is_an_error() {
+        for len in [1, 4, 7] {
+            let (mut members, topo, zap) = zap_with_embedded_block(len);
+            assert!(
+                zap_entries(&mut members, &topo, &zap, LITTLE).is_err(),
+                "{len} bytes"
+            );
+            assert!(
+                zap_lookup_bytes(&mut members, &topo, &zap, "x", LITTLE).is_err(),
+                "{len} bytes"
+            );
+        }
+    }
 }

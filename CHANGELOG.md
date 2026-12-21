@@ -18,6 +18,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   were wrong in the same blocks. The vectors in the tests are the columns that
   `zdb -R` returned for 28 blocks across four mebibytes of a RAID-Z1 pool, and
   `tests/vectors/raidz1-zdb-vectors.py` regenerates them.
+- **Two panics on crafted metadata.** A ZAP object whose block is shorter than
+  8 bytes (an embedded block pointer can declare 4) panicked on the slice that
+  reads the block type; it's now `Inconsistent("zap_short")`. A RAID-Z block
+  offset near the top of the range overflowed the column offset arithmetic,
+  which panics where overflow checks are on and wraps silently where they
+  aren't; the column map now refuses it with `Inconsistent("raidz_geom")`.
 
 ### Changed
 

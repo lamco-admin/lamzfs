@@ -75,6 +75,8 @@ mod error;
 mod file;
 mod pool;
 mod symlink;
+#[cfg(test)]
+mod synthetic_pool;
 mod vdev;
 mod walk;
 

@@ -24,7 +24,7 @@ use crate::{
 /// the L0+L1 labels (2 × 256 KiB) plus the 3.5 MiB boot block = 4 MiB. A DVA
 /// `offset` of 0 maps to this byte. (rzfs `BootBlock::BLOCK_DEVICE_OFFSET` +
 /// `BootBlock::SIZE`.)
-const LABEL_RESERVE: u64 = 4 * 1024 * 1024;
+pub(crate) const LABEL_RESERVE: u64 = 4 * 1024 * 1024;
 
 /// On-disk sector shift (512-byte sectors); DVA offsets and bp sizes are counted
 /// in these.
@@ -241,7 +241,10 @@ fn raidz_map(
         return Err(geom());
     }
     let f = b % dcols;
-    let o = (b / dcols) << ash;
+    // A hostile DVA offset can push the row's byte offset (or the wrapped
+    // columns' one sector further) past the end of a u64.
+    let o = (b / dcols).checked_mul(secsize).ok_or_else(geom)?;
+    let wrapped = o.checked_add(secsize).ok_or_else(geom)?;
     let q = s / (dcols - nparity);
     let r = s - q * (dcols - nparity);
     let bc = if r == 0 { 0 } else { r + nparity };
@@ -250,7 +253,7 @@ fn raidz_map(
     for c in 0..acols {
         let col = f + c;
         let (devidx, coff) = if col >= dcols {
-            ((col - dcols) as usize, o + secsize)
+            ((col - dcols) as usize, wrapped)
         } else {
             (col as usize, o)
         };
@@ -430,6 +433,7 @@ fn raidz1_read<R: BlockRead>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::synthetic_pool::Image;
 
     #[test]
     fn dva_offset_maps_past_the_label_reserve() {
@@ -511,6 +515,45 @@ mod tests {
     (0x2486000, 0x4000, (2, 12763136), &[(0, 12767232, 8192), (1, 12767232, 8192)]),
     ];
 
+    #[test]
+    fn raidz_map_refuses_a_row_offset_past_the_end_of_a_u64() {
+        // Row byte offset 0xffff_ffff_ffff_f000 is representable, but the
+        // columns that wrap to the next row would sit one sector further.
+        let hostile = Dva {
+            allocated: 8,
+            offset: (3 * (1u64 << 55)) - 8,
+            is_gang: false,
+            vdev: 0,
+        };
+        assert!(raidz_map(&hostile, 12, 3, 1, 8192).is_err());
+        // And past the product itself.
+        let huge = Dva {
+            offset: (1 << 62) - 1,
+            ..hostile
+        };
+        assert!(raidz_map(&huge, 12, 2, 1, 8192).is_err());
+    }
+
+    #[test]
+    fn raidz1_read_of_a_hostile_offset_fails_instead_of_panicking() {
+        let mut members: Vec<PoolMember<Image>> = (0..3)
+            .map(|_| PoolMember {
+                reader: Image(vec![0u8; 1 << 20]),
+                device_size_bytes: 1 << 20,
+            })
+            .collect();
+        let children = [Some(0), Some(1), Some(2)];
+        let mut pointer = regular_pointer(0x2000000, &[0u8; 8192]);
+        pointer.dvas[0] = Some(Dva {
+            allocated: 8,
+            offset: (3 * (1u64 << 55)) - 8,
+            is_gang: false,
+            vdev: 0,
+        });
+        let got = raidz1_read(&mut members, &children, 12, None, &pointer, 8192, 8192);
+        assert!(got.is_err());
+    }
+
     fn zdb_dva(byte_offset: u64) -> Dva {
         Dva {
             allocated: 0,
@@ -537,19 +580,6 @@ mod tests {
                 .map(|c| (c.devidx, c.offset, c.size))
                 .collect();
             assert_eq!(got, data, "data of {dva:#x}");
-        }
-    }
-
-    struct Image(Vec<u8>);
-
-    impl BlockRead for Image {
-        type Error = ();
-
-        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> core::result::Result<(), ()> {
-            let start = usize::try_from(offset).map_err(|_| ())?;
-            let src = self.0.get(start..start + buf.len()).ok_or(())?;
-            buf.copy_from_slice(src);
-            Ok(())
         }
     }
 
