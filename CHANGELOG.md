@@ -50,6 +50,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `MAX_DATASETS` is 8,192, up from 256. A Proxmox host with one zvol per
+  virtual machine disk reached 256 and `datasets()` dropped the rest without
+  saying so, `rpool/ROOT/pve-1` among them depending on the ZAP order.
+  `datasets()` is now breadth-first, as its documentation always said, so past
+  the limit the deepest datasets are the ones left out. The order of the list
+  changes with it.
 - The last eight production `unwrap`s (the system-attribute size reads in
   `dataset.rs` and the length prefixes in the LZ4 and zstd decoders) read their fixed-size
   fields with `first_chunk` and `split_first_chunk`, so a short buffer is an
@@ -58,6 +64,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`Zfs::bootfs`.** The pool's `bootfs` dataset as its path components under
+  the pool root (`[]` is the root dataset), or `None` when the property isn't
+  set. It reads the property from `pool_props` and names the dataset by walking
+  its directory up to the root, so the cost is the dataset's depth, not the
+  number of datasets. The path goes straight into `read_dir`, `stat`, `read`
+  and `read_link`. A bootloader can use it to open the root dataset without
+  listing the pool, which on a host with thousands of virtual machine disks
+  means not walking every one of them at boot.
 - **Symlink targets.** `Zfs::read_link` returns the target of a symlink as the
   bytes OpenZFS stored, at most `MAX_SYMLINK_BYTES` (4096, `PATH_MAX`); a path
   that isn't a link is `NotASymlink`. On a dataset with system attributes the

@@ -191,32 +191,31 @@ impl<R: BlockRead> Zfs<R> {
     }
 
     /// Every dataset in the pool, as its path components under the pool root
-    /// (the root dataset is the empty path `[]`). Breadth-first, bounded by
-    /// [`MAX_DATASETS`] and [`MAX_DATASET_DEPTH`] so a crafted DSL tree cannot
-    /// drive unbounded work (SPEC-LAMZFS §2.5). A subtree whose enumeration
-    /// errors is skipped rather than aborting the whole listing.
+    /// (the root dataset is the empty path `[]`). Breadth-first, so when a pool
+    /// has more than [`MAX_DATASETS`] datasets it's the deepest ones that are
+    /// left out, and bounded by [`MAX_DATASET_DEPTH`], so a crafted DSL tree
+    /// cannot drive unbounded work (SPEC-LAMZFS §2.5). A subtree whose
+    /// enumeration errors is skipped rather than aborting the whole listing.
+    /// To find the dataset a pool boots from without listing the rest, use
+    /// [`Zfs::bootfs`].
     pub fn datasets(&mut self) -> core::result::Result<Vec<Vec<String>>, Error> {
-        let mut out: Vec<Vec<String>> = alloc::vec![Vec::new()];
-        let mut queue: Vec<Vec<String>> = alloc::vec![Vec::new()];
-        while let Some(parent) = queue.pop() {
-            if out.len() >= MAX_DATASETS || parent.len() >= MAX_DATASET_DEPTH {
-                continue;
-            }
-            let parent_ref: Vec<&str> = parent.iter().map(String::as_str).collect();
-            let Ok(children) = self.child_datasets(&parent_ref) else {
-                continue;
-            };
-            for child in children {
-                if out.len() >= MAX_DATASETS {
-                    break;
-                }
-                let mut path = parent.clone();
-                path.push(child);
-                out.push(path.clone());
-                queue.push(path);
-            }
-        }
-        Ok(out)
+        Ok(collect_datasets(|parent| self.child_datasets(parent)))
+    }
+
+    /// The pool's `bootfs` dataset, as its path components under the pool root
+    /// (`[]` is the root dataset itself), or `None` when the pool's `bootfs`
+    /// property isn't set. The path is what the other methods take as
+    /// `dataset_path`, so a bootloader can read the root dataset directly
+    /// instead of listing every dataset first. The cost is the dataset's
+    /// depth, not the pool's size. A property that names no dataset, or one
+    /// that doesn't hang from the root dataset, is an error.
+    pub fn bootfs(&mut self) -> core::result::Result<Option<Vec<String>>, Error> {
+        dataset::bootfs_path(
+            &mut self.members,
+            &self.pool.topology,
+            &self.pool.mos_dnode,
+            self.pool.order,
+        )
     }
 
     /// List a directory within a dataset. `dataset_path` is the child-directory
@@ -467,8 +466,92 @@ pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_SYMLINK_BYTES: usize = 4096;
 
 /// Upper bound on datasets returned by [`Zfs::datasets`] — a crafted DSL tree
-/// cannot drive an unbounded enumeration (SPEC-LAMZFS §2.5).
-pub const MAX_DATASETS: usize = 256;
+/// cannot drive an unbounded enumeration (SPEC-LAMZFS §2.5). A host with many
+/// virtual machine disks has thousands (one zvol each), so the bound sits well
+/// above that.
+pub const MAX_DATASETS: usize = 8192;
 
 /// Upper bound on dataset nesting depth walked by [`Zfs::datasets`].
 pub const MAX_DATASET_DEPTH: usize = 16;
+
+/// Breadth-first walk of the dataset tree through `children_of`, which lists
+/// the child names under a parent path. Stops at [`MAX_DATASETS`] entries and
+/// never descends past [`MAX_DATASET_DEPTH`]; a parent whose children can't be
+/// listed is skipped.
+fn collect_datasets(
+    mut children_of: impl FnMut(&[&str]) -> core::result::Result<Vec<String>, Error>,
+) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = alloc::vec![Vec::new()];
+    let mut next = 0;
+    while let Some(parent) = out.get(next).cloned() {
+        next += 1;
+        if out.len() >= MAX_DATASETS || parent.len() >= MAX_DATASET_DEPTH {
+            continue;
+        }
+        let parent_ref: Vec<&str> = parent.iter().map(String::as_str).collect();
+        let Ok(children) = children_of(&parent_ref) else {
+            continue;
+        };
+        for child in children {
+            if out.len() >= MAX_DATASETS {
+                break;
+            }
+            let mut path = parent.clone();
+            path.push(child);
+            out.push(path);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| String::from(*s)).collect()
+    }
+
+    /// `rpool/ROOT/pve-1` beside `rpool/data` with a few thousand volumes, as
+    /// on a host with many virtual machine disks.
+    #[test]
+    fn a_pool_with_thousands_of_volumes_still_lists_its_root_dataset() {
+        let listed = collect_datasets(|parent| match parent {
+            [] => Ok(names(&["data", "ROOT"])),
+            ["ROOT"] => Ok(names(&["pve-1"])),
+            ["data"] => Ok((0..3_000)
+                .map(|i| alloc::format!("vm-{i}-disk-0"))
+                .collect()),
+            _ => Ok(Vec::new()),
+        });
+        assert_eq!(listed.len(), 3_004);
+        assert!(listed.contains(&names(&["ROOT", "pve-1"])));
+        assert_eq!(listed[0], Vec::<String>::new());
+    }
+
+    /// Past the limit it's the deepest datasets that go, never the ones near
+    /// the root.
+    #[test]
+    fn past_the_limit_the_shallow_datasets_are_kept() {
+        let listed = collect_datasets(|parent| match parent {
+            [] => Ok((0..100).map(|i| alloc::format!("top{i}")).collect()),
+            [_] => Ok((0..1_000).map(|i| alloc::format!("vol{i}")).collect()),
+            _ => Ok(Vec::new()),
+        });
+        assert_eq!(listed.len(), MAX_DATASETS);
+        assert!(listed.iter().take(101).all(|path| path.len() <= 1));
+    }
+
+    #[test]
+    fn nesting_stops_at_the_depth_limit_and_unlistable_parents_are_skipped() {
+        let listed = collect_datasets(|parent| match parent {
+            ["broken"] => Err(Error::NotFound { component: "x" }),
+            [] => Ok(names(&["a", "broken"])),
+            _ => Ok(names(&["n"])),
+        });
+        let deepest = listed.iter().map(Vec::len).max().unwrap();
+        assert_eq!(deepest, MAX_DATASET_DEPTH);
+        assert!(listed.contains(&names(&["broken"])));
+        assert!(!listed.contains(&names(&["broken", "n"])));
+    }
+}

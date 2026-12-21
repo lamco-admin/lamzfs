@@ -107,7 +107,35 @@ impl SyntheticPool {
     }
 }
 
-/// A 512-byte dnode of type `dmu` holding `pointers` (a missing one is a hole).
+/// The 512 bytes of a dnode of type `dmu` holding `pointers` (a missing one is
+/// a hole) and `bonus` of type `bonus_type`.
+pub(crate) fn dnode_bytes(
+    dmu: u8,
+    pointers: &[Vec<u8>],
+    levels: u8,
+    indirect_shift: u8,
+    block_sectors: u16,
+    max_block_id: u64,
+    bonus: (u8, &[u8]),
+) -> Vec<u8> {
+    let mut d = vec![0u8; 512];
+    d[0] = dmu;
+    d[1] = indirect_shift;
+    d[2] = levels;
+    d[3] = pointers.len().max(1) as u8;
+    d[4] = bonus.0;
+    d[8..10].copy_from_slice(&block_sectors.to_le_bytes());
+    d[10..12].copy_from_slice(&(bonus.1.len() as u16).to_le_bytes());
+    d[16..24].copy_from_slice(&max_block_id.to_le_bytes());
+    for (i, bp) in pointers.iter().enumerate() {
+        d[64 + i * 128..64 + (i + 1) * 128].copy_from_slice(bp);
+    }
+    let bonus_at = 64 + usize::from(d[3]) * 128;
+    d[bonus_at..bonus_at + bonus.1.len()].copy_from_slice(bonus.1);
+    d
+}
+
+/// A dnode of type `dmu` holding `pointers` (a missing one is a hole).
 pub(crate) fn dnode(
     dmu: u8,
     pointers: &[Vec<u8>],
@@ -116,17 +144,31 @@ pub(crate) fn dnode(
     block_sectors: u16,
     max_block_id: u64,
 ) -> Dnode {
-    let mut d = vec![0u8; 512];
-    d[0] = dmu;
-    d[1] = indirect_shift;
-    d[2] = levels;
-    d[3] = pointers.len().max(1) as u8;
-    d[8..10].copy_from_slice(&block_sectors.to_le_bytes());
-    d[16..24].copy_from_slice(&max_block_id.to_le_bytes());
-    for (i, bp) in pointers.iter().enumerate() {
-        d[64 + i * 128..64 + (i + 1) * 128].copy_from_slice(bp);
-    }
+    let d = dnode_bytes(
+        dmu,
+        pointers,
+        levels,
+        indirect_shift,
+        block_sectors,
+        max_block_id,
+        (0, &[]),
+    );
     with_decoder(&d, EndianOrder::Little, Dnode::from_decoder)
         .unwrap()
         .unwrap()
+}
+
+/// A micro-ZAP block of `(name, value)` entries, in whole sectors.
+pub(crate) fn micro_zap(entries: &[(&str, u64)]) -> Vec<u8> {
+    let mut block = words(&[0x8000_0000_0000_0003, 1, 0, 0, 0, 0, 0, 0]);
+    for (name, value) in entries {
+        let mut entry = words(&[*value]);
+        entry.extend([0u8; 6]);
+        let mut padded = name.as_bytes().to_vec();
+        padded.resize(50, 0);
+        entry.extend(padded);
+        block.extend(entry);
+    }
+    block.resize(block.len().next_multiple_of(512), 0);
+    block
 }
