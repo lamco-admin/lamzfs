@@ -16,7 +16,7 @@ Cargo.lock.bak
 .DS_Store
 *.orig
 
-# AI-agent and internal planning artifacts — never publish
+# Local tooling and internal planning artifacts: never publish
 CLAUDE.md
 **/CLAUDE.md
 AGENTS.md
