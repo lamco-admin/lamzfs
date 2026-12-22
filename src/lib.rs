@@ -191,13 +191,28 @@ impl<R: BlockRead> Zfs<R> {
     }
 
     /// Every dataset in the pool, as its path components under the pool root
-    /// (the root dataset is the empty path `[]`). Breadth-first, so when a pool
-    /// has more than [`MAX_DATASETS`] datasets it's the deepest ones that are
-    /// left out, and bounded by [`MAX_DATASET_DEPTH`], so a crafted DSL tree
-    /// cannot drive unbounded work (SPEC-LAMZFS §2.5). A subtree whose
-    /// enumeration errors is skipped rather than aborting the whole listing.
-    /// To find the dataset a pool boots from without listing the rest, use
-    /// [`Zfs::bootfs`].
+    /// (the root dataset is the empty path `[]`).
+    ///
+    /// # Order
+    ///
+    /// Breadth-first, and that order is guaranteed: The root dataset comes
+    /// first, every dataset comes before any of its children, and depth never
+    /// decreases down the list (all datasets one level below the root, then all
+    /// two levels below, and so on). Children of one parent are listed together
+    /// in the order of the parent's directory ZAP; that order is stable for a
+    /// given pool image but is not specified, and differs between pools. The
+    /// order of siblings, and which siblings come first within a level, must
+    /// not be relied on.
+    ///
+    /// # Limits
+    ///
+    /// The list is bounded by [`MAX_DATASETS`] and [`MAX_DATASET_DEPTH`], so a
+    /// crafted DSL tree cannot drive unbounded work (SPEC-LAMZFS §2.5). A pool
+    /// with more datasets than the limit loses the deepest ones; within the
+    /// last level that fits, which datasets are kept follows the sibling order
+    /// above and is unspecified. A subtree whose enumeration errors is skipped
+    /// rather than aborting the whole listing. To find the dataset a pool boots
+    /// from without listing the rest, use [`Zfs::bootfs`].
     pub fn datasets(&mut self) -> core::result::Result<Vec<Vec<String>>, Error> {
         Ok(collect_datasets(|parent| self.child_datasets(parent)))
     }
@@ -531,6 +546,30 @@ mod tests {
 
     /// Past the limit it's the deepest datasets that go, never the ones near
     /// the root.
+    #[test]
+    fn the_order_is_breadth_first_with_parents_before_children() {
+        let listed = collect_datasets(|parent| match parent {
+            [] => Ok(names(&["b", "a"])),
+            ["b"] => Ok(names(&["y", "x"])),
+            ["a"] => Ok(names(&["z"])),
+            ["b", "y"] => Ok(names(&["deep"])),
+            _ => Ok(Vec::new()),
+        });
+        let expected: Vec<Vec<String>> = [
+            &[][..],
+            &["b"],
+            &["a"],
+            &["b", "y"],
+            &["b", "x"],
+            &["a", "z"],
+            &["b", "y", "deep"],
+        ]
+        .iter()
+        .map(|path| names(path))
+        .collect();
+        assert_eq!(listed, expected);
+    }
+
     #[test]
     fn past_the_limit_the_shallow_datasets_are_kept() {
         let listed = collect_datasets(|parent| match parent {

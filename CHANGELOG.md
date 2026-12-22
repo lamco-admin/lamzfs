@@ -60,14 +60,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whose newest config says destroyed now fails with `Unsupported("pool_destroyed")`
   from `Zfs::import` and `peek_pool_id`. An exported pool still imports.
 
+### Behavior change
+
+- **`datasets()` order.** The list is now breadth-first, and that order is
+  guaranteed and documented: The root dataset first, parents before children,
+  depth never decreasing. It was depth-first (the last-found subtree first,
+  despite the documentation saying breadth-first), so code that read the old
+  order will see a different one. Siblings stay in their directory ZAP's order,
+  which is stable for a pool but unspecified. The reason is the limit: With
+  more datasets than `MAX_DATASETS`, breadth-first drops the deepest ones
+  instead of a whole subtree chosen by ZAP order, so `rpool/ROOT/pve-1` isn't
+  lost to a thousand volumes under `rpool/data`.
+
 ### Changed
 
 - `MAX_DATASETS` is 8,192, up from 256. A Proxmox host with one zvol per
   virtual machine disk reached 256 and `datasets()` dropped the rest without
   saying so, `rpool/ROOT/pve-1` among them depending on the ZAP order.
-  `datasets()` is now breadth-first, as its documentation always said, so past
-  the limit the deepest datasets are the ones left out. The order of the list
-  changes with it.
+  Past the limit the deepest datasets are the ones left out (see the order
+  change above).
 - The last eight production `unwrap`s (the system-attribute size reads in
   `dataset.rs` and the length prefixes in the LZ4 and zstd decoders) read their fixed-size
   fields with `first_chunk` and `split_first_chunk`, so a short buffer is an
