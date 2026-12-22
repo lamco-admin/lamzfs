@@ -26,7 +26,11 @@ path and no `BlockWrite`.
 
 - **Topologies:** One top-level vdev: A single disk, a mirror, or a
   single-parity **RAID-Z1**, including degraded reads that rebuild a missing or
-  corrupt column from parity. RAID-Z1 blocks of several sectors read correctly
+  corrupt column from parity. A mirror with a member missing or unreadable reads
+  from the members that are present, verifying every block's checksum, and when
+  none of the pool's devices is present the error says so
+  (`label_member_missing`). Two members that claim one device GUID (a cloned
+  disk) are refused (`label_duplicate_member`). RAID-Z1 blocks of several sectors read correctly
   in odd mebibytes of the vdev, where parity and the first data column trade
   places; that mapping is checked against pools OpenZFS 2.3.9 wrote, healthy and
   with each member missing in turn.
@@ -49,7 +53,10 @@ path and no `BlockWrite`.
   so a host with thousands of virtual machine disks doesn't pay for them at
   boot.
 - **Files and directories:** Micro and fat ZAP directories, names over 255
-  bytes (`longname`), large dnodes, large blocks, and the indirect block-pointer
+  bytes (`longname`), names that aren't UTF-8 (kept as bytes: `DirEntry::name`
+  is `None` for them, `name_bytes` and the `_raw` path methods read them
+  exactly), a file's size through the dataset's system-attribute registry,
+  regular files in a pool from before system attributes, large dnodes, large blocks, and the indirect block-pointer
   tree (sparse-file aware, including the holes `hole_birth` records). A large
   directory lists every leaf, even past a leaf that was freed.
 - **Symlinks:** `read_link` returns the target bytes OpenZFS stored, whether
@@ -65,8 +72,11 @@ never a wrong read:
 - **Active read features it doesn't implement**, checked in the label before
   the MOS is read and in the MOS `features_for_read` set after:
   `raidz_expansion`, `device_removal`, `draid`,
-  `dynamic_gang_header`, `redacted_datasets`, `redaction_list_spill`, and any
-  feature it doesn't know (`feat_unknown_read_incompat`).
+  `dynamic_gang_header`, `redacted_datasets`, `redaction_list_spill`, and the
+  OpenZFS 2.5 features `tinyzap` and `draid_failure_domains`, and any
+  feature it doesn't know (`feat_unknown_read_incompat`). A micro ZAP with its
+  reserved header bytes in use (what TinyZAP does) is
+  `zap_micro_reserved`.
 - **Several top-level vdevs** (`topo_multi_toplevel`): A stripe such as
   Proxmox's RAID0, or a pool with log or special vdevs.
 - RAID-Z2/3 and dRAID, gang blocks (`gang_block`), and encrypted datasets
@@ -88,7 +98,7 @@ abort or an unbounded allocation:
 | `Zfs::read_link` target (`MAX_SYMLINK_BYTES`) | 4,096 bytes |
 | `Zfs::datasets` entries (`MAX_DATASETS`) | 8,192, deepest dropped first |
 | Dataset nesting (`MAX_DATASET_DEPTH`) | 16 levels |
-| One directory listing | 262,144 entries, 65,536 leaf blocks, 32 MiB of names and values |
+| One directory listing | 262,144 entries, 65,536 leaf blocks (more is `zap_blocks_cap`), 32 MiB of names and values |
 | One directory entry | A name of at most 1,024 bytes and a value of at most 64 KiB |
 
 Directory buffers are allocated fallibly, so running out of memory is
@@ -148,7 +158,7 @@ impl BlockRead for Image {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bytes = std::fs::read(std::env::args().nth(1).ok_or("usage: boot <image>")?)?;
     let device_size_bytes = bytes.len() as u64;
-    let member = PoolMember { reader: Image(bytes), device_size_bytes };
+    let member = PoolMember::new(Image(bytes), device_size_bytes);
 
     // One PoolMember per device of the pool's single top-level vdev.
     let mut zfs = Zfs::import(vec![member]).map_err(|e| e.token())?;
@@ -160,7 +170,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let boot: Vec<&str> = boot.iter().map(String::as_str).collect();
 
     for entry in zfs.read_dir(&boot, &[]).map_err(|e| e.token())? {
-        println!("{:?} {}", entry.kind, entry.name);
+        println!("{:?} {}", entry.kind, entry.name().unwrap_or("(not UTF-8)"));
     }
     let kernel = zfs.read(&boot, &["boot", "vmlinuz"]).map_err(|e| e.token())?;
     println!("{} bytes", kernel.len());

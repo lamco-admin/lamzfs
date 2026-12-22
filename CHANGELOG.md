@@ -13,8 +13,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so a later release can describe a new failure, layout or entry kind without
   breaking anyone. Add a wildcard arm where you match on them. A match with no
   wildcard stops compiling, which is the only change this asks of you.
+- `Stat`, `DirEntry`, `PoolId` and `PoolMember` are `#[non_exhaustive]` too, so
+  a later release can add a field. The first three are only ever returned, so
+  match them with `..`. `PoolMember` is the one you build, so it has
+  `PoolMember::new(reader, device_size_bytes)`, and a struct literal of it no
+  longer compiles. Its fields stay public to read and change.
+- `DirEntry::name` is no longer a `String` field. A directory entry's name is
+  the bytes ZFS stored, and they aren't always UTF-8 (see Fixed), so
+  `DirEntry::name()` returns `Option<&str>`, `None` for a name that isn't text,
+  and `DirEntry::name_bytes()` returns the bytes. Code that read `entry.name`
+  calls `entry.name()` and decides what to do with `None`.
 
 ### Added
+
+- `Zfs::read_dir_raw`, `stat_raw`, `read_raw`, `read_at_raw` and `read_link_raw`
+  take the path as byte components, so a file whose name isn't UTF-8 can be
+  opened with the bytes `DirEntry::name_bytes` returned. The `&str` methods are
+  unchanged and call them. Dataset paths stay `&str`, since ZFS only allows text
+  in dataset names.
+- `LabelReason::MemberMissing` (`label_member_missing`) and
+  `LabelReason::DuplicateMember` (`label_duplicate_member`), described under
+  Changed.
+- Refusal tokens `tinyzap` and `draid_failure_domains` for the two OpenZFS 2.5
+  features that aren't read-only compatible, and `zap_micro_reserved`, described
+  under Changed. Before, the two features were `feat_unknown_read_incompat`.
 
 - `Zfs::bootfs` returns the pool's `bootfs` dataset as its path under the pool
   root (`[]` is the root dataset), or `None` when the property isn't set. It
@@ -27,6 +49,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A mirror with a member missing or unreadable imports and reads from the
+  members that are present, as RAID-Z1 already did, and every block still has to
+  verify its checksum. `Zfs::import` refused it with `BadLabel(PoolGuidMismatch)`,
+  though nothing was mismatched. A member with no readable label counts as
+  missing, since nothing identifies it. When no member the pool lists is present
+  the error is `BadLabel(MemberMissing)`. `PoolGuidMismatch` is no longer
+  produced and stays so a match on it keeps compiling.
+- A single-disk pool reads the member whose label carries the vdev's own GUID,
+  not member 0, so an unrelated device handed in first doesn't decide the
+  outcome.
+- Two members that claim one device GUID of the pool (a disk cloned with `dd`,
+  or one device handed in twice) are refused with `BadLabel(DuplicateMember)`
+  for single-disk, mirror and RAID-Z1 pools. ZFS refuses to import such a set
+  too, and the old code took whichever came first.
+- A micro ZAP whose reserved header bytes are in use is
+  `UnsupportedFeature("zap_micro_reserved")`, not `Inconsistent("zap_micro")`.
+  OpenZFS 2.5's TinyZAP (`com.hpe:tinyzap`, not read-only compatible) reuses
+  those bytes, and the block's checksum has already verified, so it's a newer
+  layout and not damage. Nothing more is claimed about the format.
 - `Zfs::datasets` lists breadth-first, as its documentation always said: The
   root dataset first, parents before children, depth never decreasing. It was
   depth-first, so code that depended on that order sees a different one.
@@ -43,6 +84,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A regular file's size is read through the dataset's system-attribute registry
+  and layout, not from the second 8-byte slot of the attribute buffer. The old
+  offset is right only while `ZPL_SIZE` is the second attribute, and a file
+  whose attributes were rewritten later could have a size read from the wrong
+  slot, which truncates or pads a kernel. Regular files in a dataset from before
+  system attributes (ZPL version 4 or lower) used to fail with
+  `UnsupportedFeature("sa_layout")`. They read now, with the size taken from the
+  znode.
+- A directory entry whose name isn't UTF-8 is never altered or hidden. A fat-ZAP
+  name was listed with U+FFFD in place of each bad byte, so two different names
+  looked alike and neither could be opened, and the same name in a micro ZAP
+  failed the whole directory and every lookup beside it. Names are bytes end to
+  end now, and a lookup compares bytes. The pool's own text ZAPs (feature lists,
+  the dataset tree, the SA registry) still refuse a name that isn't UTF-8, with
+  `Inconsistent("zap_name_utf8")`.
+- A fat ZAP that declares more than 65,536 leaf blocks stopped its walk at block
+  ID 65,535 without an error, so a later name read as not found. It's
+  `Inconsistent("zap_blocks_cap")` now.
 - RAID-Z1 blocks of two or more sectors failed with `ChecksumMismatch` in every
   odd mebibyte of the vdev, because parity and the first data column trade
   places there and the column map kept parity first. A kernel or initrd of a few

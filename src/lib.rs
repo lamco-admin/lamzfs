@@ -223,8 +223,14 @@ pub struct Zfs<R: BlockRead> {
 
 impl<R: BlockRead> Zfs<R> {
     /// Import the pool from its member device(s): read the vdev label, build the
-    /// topology (single / mirror), and select the active uberblock. Rejects an
-    /// out-of-scope topology or a missing/corrupt label with a typed error.
+    /// topology (single / mirror / RAID-Z1), and select the active uberblock.
+    /// Rejects an out-of-scope topology or a missing/corrupt label with a typed
+    /// error.
+    ///
+    /// A mirror or RAID-Z1 with devices absent imports from the ones present.
+    /// A pool whose devices aren't among `members` is
+    /// [`LabelReason::MemberMissing`], and two members that claim one device
+    /// GUID are [`LabelReason::DuplicateMember`].
     pub fn import(mut members: Vec<PoolMember<R>>) -> core::result::Result<Self, Error> {
         let pool = pool::import(&mut members)?;
         Ok(Self { members, pool })
