@@ -85,6 +85,36 @@ use alloc::{string::String, vec::Vec};
 pub use block_read::{BlockRead, PoolMember};
 pub use error::{Error, LabelReason, Location};
 
+/// A struct literal of a `#[non_exhaustive]` type doesn't compile outside the
+/// crate, so a later release can add a field without breaking a caller.
+///
+/// ```compile_fail,E0639
+/// let _ = lamzfs::Stat { kind: lamzfs::EntryKind::Regular, size: 0 };
+/// ```
+///
+/// ```compile_fail,E0639
+/// let _ = lamzfs::PoolId { guid: 1, name: String::new() };
+/// ```
+///
+/// ```compile_fail,E0639
+/// let _ = lamzfs::DirEntry {
+///     name: String::new(),
+///     kind: lamzfs::EntryKind::Regular,
+///     object_id: 1,
+/// };
+/// ```
+///
+/// ```compile_fail,E0639
+/// struct Nothing;
+/// impl lamzfs::BlockRead for Nothing {
+///     type Error = ();
+///     fn read_at(&mut self, _: u64, _: &mut [u8]) -> Result<(), ()> { Ok(()) }
+/// }
+/// let _ = lamzfs::PoolMember { reader: Nothing, device_size_bytes: 0 };
+/// ```
+#[cfg(doctest)]
+struct NonExhaustiveStructs;
+
 /// The kind of a directory entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -101,7 +131,11 @@ pub enum EntryKind {
 
 /// A directory entry: a decoded name, its kind, and its object number within the
 /// selected dataset.
+///
+/// Only this crate builds one, and a later release can add a field, so match it
+/// with `..`.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct DirEntry {
     /// The entry's name, exactly as stored.
     pub name: String,
@@ -125,7 +159,11 @@ const DIRENT_OBJ_MASK: u64 = (1 << 48) - 1;
 
 /// Metadata for a path within a dataset: its kind and, for a regular file, its
 /// logical size in bytes (0 for non-files).
+///
+/// Only this crate builds one, and a later release can add a field, so match it
+/// with `..`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Stat {
     /// What the path is.
     pub kind: EntryKind,
@@ -135,7 +173,11 @@ pub struct Stat {
 
 /// A pool's identity, read from a single member's label by [`peek_pool_id`]
 /// without a full import — used to group members into pools before import.
+///
+/// Only this crate builds one, and a later release can add a field, so match it
+/// with `..`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PoolId {
     /// The pool's GUID, the same for every member of the pool.
     pub guid: u64,

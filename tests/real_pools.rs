@@ -62,10 +62,7 @@ fn import(images: &[Vec<u8>], skip: Option<usize>) -> Zfs<Mem> {
         .iter()
         .enumerate()
         .filter(|(i, _)| Some(*i) != skip)
-        .map(|(_, img)| PoolMember {
-            reader: Mem(img.clone()),
-            device_size_bytes: img.len() as u64,
-        })
+        .map(|(_, img)| PoolMember::new(Mem(img.clone()), img.len() as u64))
         .collect();
     Zfs::import(members).unwrap_or_else(|e| panic!("import (without {skip:?}): {e:?}"))
 }
@@ -259,10 +256,7 @@ fn real_pool_labels_that_are_damaged_still_import_and_a_destroyed_pool_doesnt() 
     let members = |images: &[Vec<u8>]| -> Vec<PoolMember<Mem>> {
         images
             .iter()
-            .map(|img| PoolMember {
-                reader: Mem(img.clone()),
-                device_size_bytes: img.len() as u64,
-            })
+            .map(|img| PoolMember::new(Mem(img.clone()), img.len() as u64))
             .collect()
     };
     let destroyed = label_variant("destroyed");

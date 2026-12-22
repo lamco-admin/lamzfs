@@ -19,10 +19,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let device_size_bytes = device.size();
-    let Ok(mut zfs) = Zfs::import(vec![PoolMember {
-        reader: device,
-        device_size_bytes,
-    }]) else {
+    let Ok(mut zfs) = Zfs::import(vec![PoolMember::new(device, device_size_bytes)]) else {
         return;
     };
 

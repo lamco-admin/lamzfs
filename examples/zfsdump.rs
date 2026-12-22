@@ -56,10 +56,7 @@ fn main() -> ExitCode {
             }
         };
         let device_size_bytes = bytes.len() as u64;
-        members.push(PoolMember {
-            reader: MemImage(bytes),
-            device_size_bytes,
-        });
+        members.push(PoolMember::new(MemImage(bytes), device_size_bytes));
     }
 
     let mut zfs = match Zfs::import(members) {

@@ -55,10 +55,7 @@ fn members(fx: &Value) -> Vec<PoolMember<Mem>> {
         .map(|m| {
             let img = image(m.as_str().unwrap());
             let device_size_bytes = img.len() as u64;
-            PoolMember {
-                reader: Mem(img),
-                device_size_bytes,
-            }
+            PoolMember::new(Mem(img), device_size_bytes)
         })
         .collect()
 }

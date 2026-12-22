@@ -41,10 +41,7 @@ fuzz_target!(|inp: Input| {
         .into_iter()
         .map(|b| {
             let device_size_bytes = b.len() as u64;
-            PoolMember {
-                reader: Mem(b),
-                device_size_bytes,
-            }
+            PoolMember::new(Mem(b), device_size_bytes)
         })
         .collect();
     let Ok(mut zfs) = Zfs::import(members) else {

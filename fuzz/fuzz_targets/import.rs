@@ -21,9 +21,6 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let device_size_bytes = device.size();
-    let members = vec![PoolMember {
-        reader: device,
-        device_size_bytes,
-    }];
+    let members = vec![PoolMember::new(device, device_size_bytes)];
     let _ = Zfs::import(members);
 });

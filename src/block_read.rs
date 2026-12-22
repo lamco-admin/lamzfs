@@ -24,11 +24,26 @@ pub trait BlockRead {
 
 /// One pool member handed to [`crate::Zfs::import`]: a reader plus the byte
 /// length of that partition (accepted for device-bounds parity / future checks).
+///
+/// Build one with [`PoolMember::new`]. The fields stay public to read and
+/// change, and the type is `#[non_exhaustive]` so a later release can add one.
+#[non_exhaustive]
 pub struct PoolMember<R: BlockRead> {
     /// The block reader for this leaf device.
     pub reader: R,
     /// Byte length of the partition behind `reader`.
     pub device_size_bytes: u64,
+}
+
+impl<R: BlockRead> PoolMember<R> {
+    /// A pool member that reads through `reader`, whose device is
+    /// `device_size_bytes` long.
+    pub fn new(reader: R, device_size_bytes: u64) -> Self {
+        Self {
+            reader,
+            device_size_bytes,
+        }
+    }
 }
 
 /// Fill `buf` from `reader` at `offset`, mapping any device failure to a typed

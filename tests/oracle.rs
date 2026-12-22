@@ -65,10 +65,7 @@ fn import(name: &str) -> (Zfs<Mem>, Value) {
         .map(|m| {
             let img = decompress(m.as_str().unwrap());
             let device_size_bytes = img.len() as u64;
-            PoolMember {
-                reader: Mem(img),
-                device_size_bytes,
-            }
+            PoolMember::new(Mem(img), device_size_bytes)
         })
         .collect();
     let zfs = Zfs::import(members).unwrap_or_else(|e| panic!("import {name}: {e:?}"));
@@ -165,10 +162,7 @@ fn peek_pool_id_groups_members() {
     for m in fx["members"].as_array().unwrap() {
         let img = decompress(m.as_str().unwrap());
         let device_size_bytes = img.len() as u64;
-        let mut member = PoolMember {
-            reader: Mem(img),
-            device_size_bytes,
-        };
+        let mut member = PoolMember::new(Mem(img), device_size_bytes);
         let id = lamzfs::peek_pool_id(&mut member).expect("peek pool id");
         assert_eq!(id.guid, want_guid);
         assert_eq!(id.name, want_name);
@@ -278,10 +272,7 @@ fn raidz1_degraded_reconstructs() {
         .map(|m| {
             let img = decompress(m.as_str().unwrap());
             let device_size_bytes = img.len() as u64;
-            PoolMember {
-                reader: Mem(img),
-                device_size_bytes,
-            }
+            PoolMember::new(Mem(img), device_size_bytes)
         })
         .collect();
     let mut zfs = Zfs::import(members).expect("import degraded raidz1");
