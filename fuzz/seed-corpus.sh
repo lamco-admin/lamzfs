@@ -9,7 +9,8 @@ trap 'rm -rf "$work"' EXIT
 
 mkdir -p "$here/corpus/import" "$here/corpus/walk" "$here/corpus/link"
 for name in single_off single_lz4 single_gzip single_lzjb single_zstd blake3_boot \
-    sha512_boot gang_blocks longname ubuntu_bpool ubuntu_rpool; do
+    sha512_boot gang_blocks longname ubuntu_bpool ubuntu_rpool \
+    real_spill_links real_pre_sa real_many_datasets real_big_directory real_dedup; do
     if [ ! -f "$here/corpus/import/$name" ]; then
         zstd -d -q -f "$fixtures/$name.0.img.zst" -o "$work/$name.img"
         python3 "$here/sparse-image.py" "$work/$name.img" > "$here/corpus/import/$name"
