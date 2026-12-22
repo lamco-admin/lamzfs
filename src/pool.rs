@@ -418,6 +418,9 @@ const REFUSED_FEATURE_TOKENS: &[&str] = &[
     "dynamic_gang_header",
     "redacted_datasets",
     "redaction_list_spill",
+    // OpenZFS 2.5 features, both not read-only compatible.
+    "tinyzap",
+    "draid_failure_domains",
 ];
 
 /// Check every active feature in the MOS `features_for_read` ZAP (feature guid
@@ -553,9 +556,10 @@ mod tests {
             "dynamic_gang_header"
         );
         assert_eq!(
-            token("org.openzfs:draid_failure_domains"),
-            "feat_unknown_read_incompat"
+            token("com.seagate:draid_failure_domains"),
+            "draid_failure_domains"
         );
+        assert_eq!(token("com.hpe:tinyzap"), "tinyzap");
         assert_eq!(token("com.example:future"), "feat_unknown_read_incompat");
     }
 

@@ -236,6 +236,10 @@ pub(crate) fn zap_entries<R: BlockRead>(
     }
 }
 
+/// The reserved tail of a micro-ZAP header (after block type, salt and
+/// normalization flags).
+const MICRO_ZAP_RESERVED: core::ops::Range<usize> = 24..64;
+
 /// First `u64` of a block, in the pool byte order; `None` for a block too
 /// short to hold one (an embedded block pointer can declare 4 bytes).
 fn block_type(block: &[u8], order: EndianOrder) -> Option<u64> {
@@ -248,6 +252,17 @@ fn block_type(block: &[u8], order: EndianOrder) -> Option<u64> {
 
 /// Decode every entry of a single micro-ZAP block.
 fn micro_entries(block: &[u8], order: EndianOrder) -> Result<Vec<(String, u64)>> {
+    // The header's last 40 bytes are reserved and written as zeros by every
+    // format this reader knows. OpenZFS 2.5's TinyZAP (`com.hpe:tinyzap`, not
+    // read-only compatible) reuses them. The block's checksum already verified,
+    // so set bytes mean a newer layout, not damage, and nothing more is claimed
+    // about what they mean.
+    if block
+        .get(MICRO_ZAP_RESERVED)
+        .is_some_and(|reserved| reserved.iter().any(|&b| b != 0))
+    {
+        return Err(Error::UnsupportedFeature("zap_micro_reserved"));
+    }
     with_decoder(block, order, |dec| {
         let it = ZapMicroIterator::from_decoder(dec).map_err(|_| Error::Inconsistent {
             token: "zap_micro",
@@ -485,7 +500,7 @@ pub(crate) fn zap_lookup<R: BlockRead>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::synthetic_pool::{dnode, SyntheticPool};
+    use crate::synthetic_pool::{dnode, micro_zap, SyntheticPool};
 
     const LITTLE: EndianOrder = EndianOrder::Little;
 
@@ -724,5 +739,53 @@ mod tests {
                 "{len} bytes"
             );
         }
+    }
+
+    /// A micro ZAP holding `entries` in one direct block.
+    fn micro_zap_object(
+        block: &[u8],
+    ) -> (
+        Vec<PoolMember<crate::synthetic_pool::Image>>,
+        Topology,
+        Dnode,
+    ) {
+        let mut pool = SyntheticPool::new();
+        let pointer = pool.block_pointer(block, 13, 0);
+        let sectors = (block.len() / 512) as u16;
+        let zap = dnode(13, &[pointer], 1, 14, sectors, 0);
+        let (members, topo) = pool.single_vdev();
+        (members, topo, zap)
+    }
+
+    /// A header whose reserved bytes (24 to 63) are in use is a micro-ZAP
+    /// form this reader doesn't know, so it must say so instead of calling
+    /// the block corrupt.
+    #[test]
+    fn a_micro_zap_header_with_reserved_bytes_in_use_is_unsupported() {
+        for at in [24, 30, 40, 63] {
+            let mut block = micro_zap(&[("a", 1)]);
+            block[at] = 1;
+            let (mut members, topo, zap) = micro_zap_object(&block);
+            let listed = zap_entries(&mut members, &topo, &zap, LITTLE);
+            assert_eq!(
+                listed,
+                Err(Error::UnsupportedFeature("zap_micro_reserved")),
+                "byte {at}"
+            );
+            let found = zap_lookup_bytes(&mut members, &topo, &zap, "a", LITTLE);
+            assert_eq!(
+                found,
+                Err(Error::UnsupportedFeature("zap_micro_reserved")),
+                "byte {at}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plain_micro_zap_still_lists() {
+        let block = micro_zap(&[("a", 1), ("b", 2)]);
+        let (mut members, topo, zap) = micro_zap_object(&block);
+        let listed = zap_entries(&mut members, &topo, &zap, LITTLE).unwrap();
+        assert_eq!(listed, [("a".into(), 1), ("b".into(), 2)]);
     }
 }
