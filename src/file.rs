@@ -40,6 +40,13 @@ const BLKPTR_SIZE: usize = 128;
 /// attacker-controlled metadata). SPEC-LAMZFS §2.5.
 const DN_MAX_LEVELS: u8 = 16;
 
+/// A block pointer with no DVA at all is a hole. A pool with `hole_birth` marks
+/// freed or never-written ranges this way, with the birth time and sizes still
+/// set, so it isn't the all-zero pointer that decodes to `None`.
+fn is_hole(bp: &BlockPointer) -> bool {
+    matches!(bp, BlockPointer::Regular(r) if r.dvas.iter().all(Option::is_none))
+}
+
 /// Read logical block `blkid` of `dnode`, descending its indirect tree. Returns
 /// `None` for a hole (an absent pointer at any level), which the caller treats as
 /// zeros. `order` is the pool's byte order (from the rooting block pointer).
@@ -82,6 +89,9 @@ pub(crate) fn read_dnode_block<R: BlockRead>(
     let Some(Some(top)) = ptrs.get(top_idx) else {
         return Ok(None); // out of range or a hole at the top level
     };
+    if is_hole(top) {
+        return Ok(None);
+    }
     if levels == 1 {
         return Ok(Some(read_block_pointer(members, topo, top)?));
     }
@@ -104,7 +114,7 @@ pub(crate) fn read_dnode_block<R: BlockRead>(
                 where_: Location::Indirect { obj: 0, level: l },
             }
         })?;
-        let Some(child) = child else {
+        let Some(child) = child.filter(|c| !is_hole(c)) else {
             return Ok(None); // hole at an indirect level
         };
         let block = read_block_pointer(members, topo, &child)?;
@@ -161,4 +171,56 @@ pub(crate) fn read_dnode_range<R: BlockRead>(
         filled += want;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use super::*;
+    use crate::synthetic_pool::{dnode, SyntheticPool};
+
+    /// A hole the way `hole_birth` writes it: Birth, sizes and type set, every
+    /// DVA zero.
+    fn hole_pointer(level: u64) -> Vec<u8> {
+        let mut bp = vec![0u8; 128];
+        let prop = 31 | (31 << 16) | (2 << 32) | (2 << 40) | (13 << 48) | (level << 56) | (1 << 63);
+        bp[48..56].copy_from_slice(&prop.to_le_bytes());
+        bp[80..88].copy_from_slice(&7u64.to_le_bytes());
+        bp[88..96].copy_from_slice(&7u64.to_le_bytes());
+        bp
+    }
+
+    #[test]
+    fn a_hole_with_a_birth_time_reads_as_zeros_at_every_level() {
+        let mut pool = SyntheticPool::new();
+        let data = pool.block_pointer(&[0xabu8; 16384], 19, 0);
+        let mut indirect = hole_pointer(0);
+        indirect.extend(&data);
+        indirect.resize(16384, 0);
+        let top = pool.block_pointer(&indirect, 19, 1);
+        let (mut members, topo) = pool.single_vdev();
+        let order = EndianOrder::Little;
+
+        let two_levels = dnode(19, &[top], 2, 14, 32, 1);
+        assert_eq!(
+            read_dnode_block(&mut members, &topo, &two_levels, 0, order),
+            Ok(None)
+        );
+        assert_eq!(
+            read_dnode_block(&mut members, &topo, &two_levels, 1, order)
+                .unwrap()
+                .unwrap()[0],
+            0xab
+        );
+        let bytes = read_dnode_range(&mut members, &topo, &two_levels, 0, 32768, order).unwrap();
+        assert!(bytes[..16384].iter().all(|b| *b == 0));
+        assert!(bytes[16384..].iter().all(|b| *b == 0xab));
+
+        let direct = dnode(19, &[hole_pointer(0)], 1, 14, 32, 0);
+        assert_eq!(
+            read_dnode_block(&mut members, &topo, &direct, 0, order),
+            Ok(None)
+        );
+    }
 }
