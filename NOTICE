@@ -1,12 +1,12 @@
-lamzfs — third-party attribution
+lamzfs third-party attribution
 ================================
 
 lamzfs vendors the on-disk ZFS *decoders* from:
 
-  rzfs  —  https://github.com/cybojanek/rzfs
+  rzfs: https://github.com/cybojanek/rzfs
   Commit: ea41cf0b5b29c17df92c4a631184aa1db5eb72a9
   Upstream license: GPL-2.0 OR MIT (per-file SPDX, dual)
-  Copyright (c) the rzfs authors (cybojanek)
+  Copyright (c) 2024 Jan Kasiak
 
 LICENSE ELECTION
 ----------------
@@ -16,10 +16,38 @@ from `GPL-2.0 OR MIT` to `MIT`, with a provenance line recording the source
 commit. The election is a downstream right of the `OR` license; no GPL terms
 apply to lamzfs.
 
-The MIT election was validated by a dependency audit at the vendored commit:
-`rzfs/lib/Cargo.toml` declares an EMPTY `[dependencies]` section (zero runtime
-dependencies), so nothing transitive can re-impose GPL-only terms. See
-docs/PORTING-NOTES.md for the audit record.
+At the vendored commit, `rzfs/lib/Cargo.toml` declares an empty
+`[dependencies]` section (no runtime dependencies), so nothing transitive can
+re-impose GPL-only terms.
+
+The rzfs MIT license, which requires its copyright and permission notice to
+accompany copies and substantial portions of the vendored files, reads:
+
+    Copyright (c) 2024 Jan Kasiak
+
+    Permission is hereby granted, free of charge, to any
+    person obtaining a copy of this software and associated
+    documentation files (the "Software"), to deal in the
+    Software without restriction, including without
+    limitation the rights to use, copy, modify, merge,
+    publish, distribute, sublicense, and/or sell copies of
+    the Software, and to permit persons to whom the Software
+    is furnished to do so, subject to the following
+    conditions:
+
+    The above copyright notice and this permission notice
+    shall be included in all copies or substantial portions
+    of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+    ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+    TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+    PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+    SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+    CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+    OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+    IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
 
 WHAT IS VENDORED (MIT)
 ----------------------
@@ -27,13 +55,16 @@ The `src/phys/`, `src/checksum/`, `src/compression/`, and `src/util/` subtrees
 (the format decoders, scalar checksums, and the LZJB decompressor) are ported
 from rzfs `lib/src`. The std-only `userspace` block device layer, the
 SIMD-accelerated checksum paths, the `arch` CPUID dispatch, and the
-`exe`/`fuse`/`module` crates are not vendored — lamzfs is scalar-only and
+`exe`/`fuse`/`module` crates are not vendored: lamzfs is scalar-only and
 `#![forbid(unsafe_code)]`.
 
 CHANGES TO VENDORED FILES
 -------------------------
-Each is marked with a `lamzfs:` comment at the change.
+Each is marked with a comment at the change. rzfs's own `#[cfg(test)]` test
+modules and a few imports they alone used are not carried.
 
+- src/phys/block_pointer.rs: The logical and physical sizes of an embedded
+  block pointer are stored minus one, so both get the missing `+ 1` on decode.
 - src/phys/nv.rs (0.1.3): XDR fixed-width arrays are read after their element
   count, so a label holding one (raidz_expand_txgs) decodes; a native-encoded
   list returns UnknownEncoding instead of reaching todo!().
@@ -42,17 +73,16 @@ Each is marked with a `lamzfs:` comment at the change.
 
 WHAT IS NEW lamzfs CODE (MIT OR Apache-2.0)
 -------------------------------------------
-All other files — the pool import, vdev topology + DVA routing, dataset walk,
-ZAP/path resolution, file read with decompression dispatch, the `BlockRead`
-seam, and the public API and error surface — are original lamzfs code under
+All other files (the pool import, vdev topology and DVA routing, dataset walk,
+ZAP and path resolution, file read with decompression dispatch, the `BlockRead`
+seam, and the public API and error surface) are original lamzfs code under
 `MIT OR Apache-2.0` (see LICENSE-MIT, LICENSE-APACHE).
 
 CRATE LICENSE FLOOR
 -------------------
 Because the vendored subtree is MIT-only, the crate's effective floor license is
 `MIT` (Cargo.toml `license = "MIT"`). New files are additionally available under
-Apache-2.0 per their SPDX headers. Microsoft Secure Boot signing accepts MIT; no
-GPL code is linked.
+Apache-2.0 per their SPDX headers. No GPL code is linked.
 
 The third-party crates lamzfs depends on at build time (`lz4_flex`, `ruzstd`,
 `miniz_oxide`, `sha2` for SHA-512 and `blake3` for BLAKE3) are each
