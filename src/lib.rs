@@ -87,6 +87,7 @@ pub use error::{Error, LabelReason, Location};
 
 /// The kind of a directory entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EntryKind {
     /// A regular file.
     Regular,

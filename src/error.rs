@@ -6,7 +6,11 @@
 //! and without the token drifting across releases.
 
 /// A ZFS pool read or import failure.
+///
+/// Marked `#[non_exhaustive]`: a later release can add a variant for a layout or
+/// feature the reader learns to describe, so match with a wildcard arm.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     /// An underlying [`BlockRead`](crate::BlockRead) call failed for a member.
     Io {
@@ -88,6 +92,7 @@ pub enum Error {
 
 /// Why a vdev label was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LabelReason {
     /// The boot-block / nvlist magic was wrong.
     BadMagic,
@@ -103,6 +108,7 @@ pub enum LabelReason {
 
 /// Where in the read walk an [`Error::Inconsistent`] surfaced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Location {
     /// While decoding a vdev's config.
     Vdev {

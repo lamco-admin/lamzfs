@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+
+- `Error`, `LabelReason`, `Location` and `EntryKind` are `#[non_exhaustive]`,
+  so a later release can describe a new failure, layout or entry kind without
+  breaking anyone. Add a wildcard arm where you match on them. A match with no
+  wildcard stops compiling, which is the only change this asks of you.
+
 ### Added
 
 - `Zfs::bootfs` returns the pool's `bootfs` dataset as its path under the pool

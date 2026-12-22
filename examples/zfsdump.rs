@@ -107,7 +107,7 @@ fn print_listing<R: BlockRead>(zfs: &mut Zfs<R>, ds: &[&str], entries: &[DirEntr
             EntryKind::Directory => "dir ",
             EntryKind::Regular => "file",
             EntryKind::Symlink => "link",
-            EntryKind::Other => "??? ",
+            _ => "??? ",
         };
         if e.kind == EntryKind::Regular {
             match zfs.read(ds, &[e.name.as_str()]) {
