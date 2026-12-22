@@ -4,7 +4,7 @@
 [![Docs.rs](https://docs.rs/lamzfs/badge.svg)](https://docs.rs/lamzfs)
 [![CI](https://github.com/lamco-admin/lamzfs/actions/workflows/ci.yml/badge.svg)](https://github.com/lamco-admin/lamzfs/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](#license)
-[![Website](https://img.shields.io/badge/website-lamco.ai-blue.svg)](https://lamco.ai/products/lamboot/)
+[![Website](https://img.shields.io/badge/website-lamco.ai-blue.svg)](https://lamco.ai/open-source/lamboot-filesystems/lamzfs/)
 
 A `no_std` + `alloc`, **read-only** ZFS pool reader for UEFI bootloaders, from
 Lamco Development LLC.
@@ -13,21 +13,28 @@ Lamco Development LLC.
 reads its files: Enough for a bootloader to find a kernel and initramfs without
 the OpenZFS kernel module, without `std`, and without a GPL UEFI driver. The
 motivating target is Ubuntu and Debian root-on-ZFS, which keep a simple `bpool`
-boot pool. **Read-only by construction**: There is no write path and no
-`BlockWrite`.
+boot pool, and Proxmox VE's. **Read-only by construction**: There is no write
+path and no `BlockWrite`.
 
-- **Website:** [LamBoot](https://lamco.ai/products/lamboot/), the bootloader lamzfs is maintained for
+- **Website:** [lamzfs on lamco.ai](https://lamco.ai/open-source/lamboot-filesystems/lamzfs/), part of [LamBoot](https://lamco.ai/products/lamboot/), the bootloader lamzfs is maintained for
 - **Documentation:** [docs.rs/lamzfs](https://docs.rs/lamzfs) and the [LamBoot docs](https://lamco.ai/products/lamboot/docs/)
 - **Repository:** [github.com/lamco-admin/lamzfs](https://github.com/lamco-admin/lamzfs)
+- **Changelog:** [CHANGELOG.md](https://github.com/lamco-admin/lamzfs/blob/main/CHANGELOG.md)
 - **Company:** [Lamco Development LLC](https://lamco.ai/)
 
 ## What it reads
 
 - **Topologies:** One top-level vdev: A single disk, a mirror, or a
-  single-parity **RAID-Z1** (including degraded reads that rebuild a missing or
-  corrupt column from parity). The active uberblock is chosen from all four
-  labels of every member, so a mirror member that missed the last writes can't
-  win.
+  single-parity **RAID-Z1**, including degraded reads that rebuild a missing or
+  corrupt column from parity. RAID-Z1 blocks of several sectors read correctly
+  in odd mebibytes of the vdev, where parity and the first data column trade
+  places; that mapping is checked against pools OpenZFS 2.3.9 wrote, healthy and
+  with each member missing in turn.
+- **Pool import:** The config comes from all four labels of every member, and
+  the one with the highest `txg` wins, so a zeroed or overwritten first
+  label doesn't fail a sound pool and a mirror member that missed the last
+  writes can't supply the active uberblock. A pool that was destroyed is
+  refused (`pool_destroyed`); an exported pool still imports.
 - **Pools as installers create them:** Proxmox VE's (every feature enabled),
   Ubuntu's `bpool` and its `rpool` with `dnodesize=auto`, `xattr=sa`,
   `acltype=posixacl` and `normalization=formD`.
@@ -35,10 +42,19 @@ boot pool. **Read-only by construction**: There is no write path and no
   feature).
 - **Checksums:** Fletcher-2/4, SHA-256, SHA-512 (OpenZFS's SHA-512/256) and
   BLAKE3 (keyed with the pool's checksum salt, as OpenZFS does).
-- The full read walk: The vdev label, uberblock, MOS, DSL, dataset, ZPL, ZAP
-  directories (micro and fat), names over 255 bytes (`longname`), large
-  dnodes, large blocks, and the indirect block-pointer tree (sparse-file
-  aware).
+- **Datasets:** `datasets()` lists them breadth-first: The root dataset first,
+  parents before children, depth never decreasing. Siblings keep their
+  directory's order, which is stable for a pool but unspecified. `bootfs()`
+  returns the dataset the pool boots from as a path, without listing the rest,
+  so a host with thousands of virtual machine disks doesn't pay for them at
+  boot.
+- **Files and directories:** Micro and fat ZAP directories, names over 255
+  bytes (`longname`), large dnodes, large blocks, and the indirect block-pointer
+  tree (sparse-file aware, including the holes `hole_birth` records). A large
+  directory lists every leaf, even past a leaf that was freed.
+- **Symlinks:** `read_link` returns the target bytes OpenZFS stored, whether
+  they sit in the dnode's bonus buffer, in a spill block, or after the znode in
+  a pool from before system attributes.
 
 ## What it refuses
 
@@ -58,6 +74,25 @@ never a wrong read:
 - Skein and Edon-R checksums, block by block (`csum_skein`, `csum_edonr`).
   Both are keyed with the pool's salt, and no permissive Rust implementation
   of either offers a keyed mode (Debian packages neither).
+- **Destroyed pools** (`pool_destroyed`), because their devices may have been
+  reused since.
+
+### Limits
+
+Disk-controlled sizes are bounded, so a crafted pool gets an error and not an
+abort or an unbounded allocation:
+
+| Limit | Value |
+|---|---|
+| `Zfs::read` file size (`MAX_FILE_BYTES`) | 256 MiB |
+| `Zfs::read_link` target (`MAX_SYMLINK_BYTES`) | 4,096 bytes |
+| `Zfs::datasets` entries (`MAX_DATASETS`) | 8,192, deepest dropped first |
+| Dataset nesting (`MAX_DATASET_DEPTH`) | 16 levels |
+| One directory listing | 262,144 entries, 65,536 leaf blocks, 32 MiB of names and values |
+| One directory entry | A name of at most 1,024 bytes and a value of at most 64 KiB |
+
+Directory buffers are allocated fallibly, so running out of memory is
+`OutOfMemory`.
 
 ## Installation
 
@@ -71,6 +106,10 @@ or in `Cargo.toml`:
 [dependencies]
 lamzfs = "0.1"
 ```
+
+The minimum supported Rust version is 1.87. The crate is `no_std` and needs
+`alloc`; the `std` feature only adds `impl std::error::Error for Error`. It
+contains no `unsafe` (`#![forbid(unsafe_code)]`).
 
 ### Features
 
@@ -93,25 +132,44 @@ Implement `BlockRead` over your device, then import and read:
 ```rust
 use lamzfs::{BlockRead, PoolMember, Zfs};
 
-# struct Disk;
-# impl BlockRead for Disk {
-#     type Error = ();
-#     fn read_at(&mut self, _off: u64, _buf: &mut [u8]) -> Result<(), ()> { Ok(()) }
-# }
-# fn members() -> Vec<PoolMember<Disk>> { Vec::new() }
-let mut zfs = Zfs::import(members())?;          // one PoolMember per vdev member
-println!("pool {} ({:#x})", zfs.pool_name(), zfs.pool_guid());
+struct Image(Vec<u8>);
 
-// Dataset path = child-directory components under the pool root; the second
-// argument is the directory within that dataset (empty = its root).
-for entry in zfs.read_dir(&["BOOT", "default"], &[])? {
-    println!("{:?} {}", entry.kind, entry.name);
+impl BlockRead for Image {
+    type Error = ();
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), ()> {
+        let start = usize::try_from(offset).map_err(|_| ())?;
+        let end = start.checked_add(buf.len()).ok_or(())?;
+        buf.copy_from_slice(self.0.get(start..end).ok_or(())?);
+        Ok(())
+    }
 }
-let kernel = zfs.read(&["BOOT", "default"], &["vmlinuz"])?;
-# Ok::<(), lamzfs::Error>(())
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let bytes = std::fs::read(std::env::args().nth(1).ok_or("usage: boot <image>")?)?;
+    let device_size_bytes = bytes.len() as u64;
+    let member = PoolMember { reader: Image(bytes), device_size_bytes };
+
+    // One PoolMember per device of the pool's single top-level vdev.
+    let mut zfs = Zfs::import(vec![member]).map_err(|e| e.token())?;
+    println!("pool {} ({:#x})", zfs.pool_name(), zfs.pool_guid());
+
+    // A dataset path is its child-directory components under the pool root;
+    // the pool's bootfs names the one to boot from.
+    let boot = zfs.bootfs().map_err(|e| e.token())?.unwrap_or_default();
+    let boot: Vec<&str> = boot.iter().map(String::as_str).collect();
+
+    for entry in zfs.read_dir(&boot, &[]).map_err(|e| e.token())? {
+        println!("{:?} {}", entry.kind, entry.name);
+    }
+    let kernel = zfs.read(&boot, &["boot", "vmlinuz"]).map_err(|e| e.token())?;
+    println!("{} bytes", kernel.len());
+    Ok(())
+}
 ```
 
-See [`examples/zfsdump.rs`](examples/zfsdump.rs) for a runnable host tool.
+See [`examples/zfsdump.rs`](https://github.com/lamco-admin/lamzfs/blob/main/examples/zfsdump.rs)
+for a runnable host tool.
 
 ## Testing
 
@@ -120,24 +178,31 @@ kernel is the oracle: Every file must hash to what the kernel wrote, and every
 refused layout must fail with its named token. `tests/fixtures/regen.sh` builds
 the original `compatibility=grub2` pools and `tests/fixtures/regen-installer.sh`
 the installer-shaped and refused ones (both need the ZFS kernel module and
-sudo). `tests/make-real-pools.sh` builds the pools for the cases the first two
-don't reach, and `tests/fixtures/REAL-POOLS.md` records how the committed set
-was made: OpenZFS 2.3.9 on Debian 13, with `zdb` output as the second oracle.
-They cover RAID-Z1 with multi-MiB files read healthy and with each member
-missing (including blocks in odd mebibytes, where parity and the first data
-column trade places), symlinks in a spill block and in a pre-SA dataset, 704
-datasets with `bootfs`, a directory that lost leaves, a dedup pool, and a
-RAID-Z1 pool with its first labels zeroed or destroyed. Four fuzz targets live
-in `fuzz/`.
+sudo). `tests/make-real-pools.sh` builds the pools for the cases those two
+don't reach, with OpenZFS 2.3.9 on Debian 13 and `zdb` output as a second
+oracle. They cover RAID-Z1 with multi-MiB files read healthy and with each
+member missing, symlinks in a spill block and in a pre-SA dataset, 704 datasets
+with `bootfs`, a directory that lost leaves, a dedup pool, and a RAID-Z1 pool
+with its first labels zeroed or destroyed. The fixtures aren't in the published
+crate. Four fuzz targets live in
+[`fuzz/`](https://github.com/lamco-admin/lamzfs/blob/main/fuzz/README.md), and
+CI runs each of them on every pull request.
 
 ## Basis
 
 The on-disk **decoders** are vendored from
 [rzfs](https://github.com/cybojanek/rzfs), electing the MIT half of its
-`GPL-2.0 OR MIT` dual license: A clean-room reader, not GPL kernel or userspace
-source. The orchestration (pool import, vdev routing, feature gate, dataset
-walk, path resolve, file read) is new `lamzfs` code. The crate is scalar-only
-and `#![forbid(unsafe_code)]`. See [`NOTICE`](NOTICE) for attribution.
+`GPL-2.0 OR MIT` dual license, so no GPL code is linked. The orchestration (pool
+import, vdev routing, feature gate, dataset walk, path resolve, file read) is
+new `lamzfs` code. The crate is scalar-only. See
+[`NOTICE`](https://github.com/lamco-admin/lamzfs/blob/main/NOTICE) for
+attribution.
+
+## About Lamco
+
+[Lamco Development LLC](https://lamco.ai/) writes LamBoot, a memory-safe UEFI
+bootloader in Rust, and the filesystem readers it boots from. lamzfs is the
+ZFS one.
 
 ## Contributing
 
@@ -149,10 +214,12 @@ to the read path should come with a fixture built by one of the scripts in
 ## License
 
 The crate as published is **MIT**
-([LICENSE-MIT](LICENSE-MIT)). The vendored rzfs decoders are MIT only, by the
-election recorded in [`NOTICE`](NOTICE). The code written for lamzfs is
-additionally available under the Apache License, Version 2.0
-([LICENSE-APACHE](LICENSE-APACHE)), as each of its files' SPDX headers says.
+([LICENSE-MIT](https://github.com/lamco-admin/lamzfs/blob/main/LICENSE-MIT)).
+The vendored rzfs decoders are MIT only, by the election recorded in
+[`NOTICE`](https://github.com/lamco-admin/lamzfs/blob/main/NOTICE). The code
+written for lamzfs is additionally available under the Apache License, Version
+2.0 ([LICENSE-APACHE](https://github.com/lamco-admin/lamzfs/blob/main/LICENSE-APACHE)),
+as each of its files' SPDX headers says.
 
 Copyright 2025-2026 Lamco Development LLC.
 
