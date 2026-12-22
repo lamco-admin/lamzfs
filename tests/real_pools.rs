@@ -10,8 +10,8 @@
 //! Manifest fields (all optional but `name` and `members`): `dataset` (default
 //! dataset path), `files` (`path`, `sha256`, optional `dataset`), `links`
 //! (`path`, `target_hex`, optional `dataset`), `bootfs`, `min_datasets`,
-//! `dir_listing` (`dir`, `names`), `pre_sa` (regular files must fail with the
-//! typed `sa_layout` error), and `degraded` (repeat the file checks with each
+//! `dir_listing` (`dir`, `names`), `pre_sa` (a dataset from before system
+//! attributes, whose regular files read byte for byte like any other), and `degraded` (repeat the file checks with each
 //! member of a RAID-Z1 left out).
 
 use std::io::Read as _;
@@ -93,15 +93,6 @@ fn check_files(zfs: &mut Zfs<Mem>, fx: &Value, label: &str) {
         let ds = dataset_of(fx, file);
         let path = components(file["path"].as_str().unwrap());
         let got = zfs.read(&ds, &path);
-        if fx["pre_sa"].as_bool() == Some(true) {
-            assert!(
-                matches!(got, Err(Error::UnsupportedFeature("sa_layout"))),
-                "{} {label} {path:?}: {:?}",
-                fx["name"],
-                got.map(|v| v.len())
-            );
-            continue;
-        }
         let data = got.unwrap_or_else(|e| panic!("{} {label} {path:?}: {e:?}", fx["name"]));
         assert_eq!(
             hex(&Sha256::digest(&data)),

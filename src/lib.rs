@@ -351,7 +351,14 @@ impl<R: BlockRead> Zfs<R> {
                 obj,
                 order,
             )?;
-            dataset::sa_file_size(&object.bonus, order)?
+            symlink::file_size(
+                &mut self.members,
+                &self.pool.topology,
+                &ds,
+                &object,
+                obj,
+                order,
+            )?
         } else {
             0
         };
@@ -518,7 +525,14 @@ impl<R: BlockRead> Zfs<R> {
             obj,
             order,
         )?;
-        let size = dataset::sa_file_size(&object.bonus, order)?;
+        let size = symlink::file_size(
+            &mut self.members,
+            &self.pool.topology,
+            ds,
+            &object,
+            obj,
+            order,
+        )?;
         Ok((object.dnode, size))
     }
 }

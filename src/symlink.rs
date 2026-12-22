@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Symlink targets.
+//! Symlink targets and regular-file sizes.
 //!
-//! A symlink on a dataset with system attributes (every pool OpenZFS creates
+//! Both live in system attributes (`ZPL_SYMLINK`, `ZPL_SIZE`) or, on a dataset
+//! from before them, in the znode. A symlink on a dataset with system attributes (every pool OpenZFS creates
 //! today) keeps its target in the `ZPL_SYMLINK` attribute, a variable-length
 //! attribute that lives in the dnode's bonus buffer when the target fits and in
 //! the spill block when it doesn't. Locating it means reading the dataset's SA
@@ -9,7 +10,9 @@
 //! variable-length ones (an ACL) whose lengths sit in the buffer's header, so no
 //! fixed offset works. A dataset from before system attributes (ZPL version 4 or
 //! lower) stores the target after the 264-byte znode in the bonus buffer, or in
-//! the dnode's first data block when it doesn't fit there.
+//! the dnode's first data block when it doesn't fit there. A file's size is
+//! found the same way, through the registry and the layout, and a pre-SA file's
+//! size sits in the znode at `zp_size`, where a symlink's length does too.
 
 use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 use core::ops::Range;
@@ -29,6 +32,7 @@ const ZPL_MASTER_NODE: u64 = 1;
 const SA_MAGIC: u32 = 0x002F_505A;
 const SA_HEADER_FIXED: usize = 6;
 const SYMLINK_ATTR: &str = "ZPL_SYMLINK";
+const SIZE_ATTR: &str = "ZPL_SIZE";
 /// A real registry holds about two dozen attributes; the bound keeps a hostile
 /// registry ZAP from driving unbounded work.
 const MAX_SA_ATTRS: usize = 1024;
@@ -154,11 +158,12 @@ fn locate_attr(
 }
 
 /// A dataset's system-attribute registry, with each attribute's registered length
-/// (0 for variable) and the number given to `ZPL_SYMLINK`, plus the ZAP of
-/// layouts, which is read one layout at a time.
+/// (0 for variable) and the numbers given to `ZPL_SYMLINK` and `ZPL_SIZE`, plus
+/// the ZAP of layouts, which is read one layout at a time.
 struct SaTables {
     registered: BTreeMap<u16, u16>,
-    symlink: u16,
+    symlink: Option<u16>,
+    size: Option<u16>,
     layouts: Dnode,
 }
 
@@ -187,19 +192,22 @@ impl SaTables {
         }
         let mut registered = BTreeMap::new();
         let mut symlink = None;
+        let mut size = None;
         for (name, value) in entries {
             // The registration word holds the attribute number in bits 0 to 15 and its length in bits 24 to 39.
             let number = (value & 0xffff) as u16;
             let length = ((value >> 24) & 0xffff) as u16;
             if name == SYMLINK_ATTR {
                 symlink = Some(number);
+            } else if name == SIZE_ATTR {
+                size = Some(number);
             }
             registered.insert(number, length);
         }
-        let symlink = symlink.ok_or(Error::UnsupportedFeature("sa_symlink_attr"))?;
         Ok(Self {
             registered,
             symlink,
+            size,
             layouts,
         })
     }
@@ -231,21 +239,14 @@ impl SaTables {
         topo: &Topology,
         buf: &[u8],
         order: EndianOrder,
+        want: u16,
         obj: u64,
     ) -> Result<Option<Range<usize>>> {
         let Some((number, hdrsz)) = sa_header(buf, order, obj)? else {
             return Ok(None);
         };
         let layout = self.layout(members, topo, number, order)?;
-        locate_attr(
-            buf,
-            order,
-            hdrsz,
-            &layout,
-            &self.registered,
-            self.symlink,
-            obj,
-        )
+        locate_attr(buf, order, hdrsz, &layout, &self.registered, want, obj)
     }
 }
 
@@ -271,27 +272,104 @@ fn sa_target<R: BlockRead>(
     order: EndianOrder,
 ) -> Result<Vec<u8>> {
     let tables = SaTables::load(members, topo, ds, order)?;
-    if let Some(range) = tables.find_in(members, topo, &object.bonus, order, obj)? {
+    let want = tables
+        .symlink
+        .ok_or(Error::UnsupportedFeature("sa_symlink_attr"))?;
+    if let Some(range) = tables.find_in(members, topo, &object.bonus, order, want, obj)? {
         return capped(&range, &object.bonus);
     }
+    let spill = read_spill(members, topo, object, order, obj)?
+        .ok_or_else(|| inconsistent("sa_no_symlink", obj))?;
+    let range = tables
+        .find_in(members, topo, &spill, order, want, obj)?
+        .ok_or_else(|| inconsistent("sa_no_symlink", obj))?;
+    capped(&range, &spill)
+}
+
+/// The object's spill block, when it has one.
+fn read_spill<R: BlockRead>(
+    members: &mut [PoolMember<R>],
+    topo: &Topology,
+    object: &ObjectDnode,
+    order: EndianOrder,
+    obj: u64,
+) -> Result<Option<Vec<u8>>> {
     let Some(raw) = &object.spill else {
-        return Err(inconsistent("sa_no_symlink", obj));
+        return Ok(None);
     };
     let bp = with_decoder(raw, order, BlockPointer::from_decoder)
         .map_err(|_| inconsistent("spill_bp", obj))?
         .ok_or_else(|| inconsistent("spill_hole", obj))?;
-    let spill = read_block_pointer(members, topo, &bp)?;
-    let range = tables
-        .find_in(members, topo, &spill, order, obj)?
-        .ok_or_else(|| inconsistent("sa_no_symlink", obj))?;
-    capped(&range, &spill)
+    read_block_pointer(members, topo, &bp).map(Some)
+}
+
+/// The 8-byte attribute `want` as a number. A registered length other than 8 is
+/// corrupt, since `ZPL_SIZE` is a 64-bit attribute.
+fn attr_u64(
+    buf: &[u8],
+    order: EndianOrder,
+    range: Option<Range<usize>>,
+    obj: u64,
+) -> Result<Option<u64>> {
+    let Some(range) = range else {
+        return Ok(None);
+    };
+    if range.len() != 8 {
+        return Err(inconsistent("sa_size_len", obj));
+    }
+    get_u64(buf, range.start, order)
+        .map(Some)
+        .ok_or_else(|| inconsistent("sa_attr_oob", obj))
+}
+
+fn sa_size<R: BlockRead>(
+    members: &mut [PoolMember<R>],
+    topo: &Topology,
+    ds: &Dataset,
+    object: &ObjectDnode,
+    obj: u64,
+    order: EndianOrder,
+) -> Result<u64> {
+    let tables = SaTables::load(members, topo, ds, order)?;
+    let want = tables
+        .size
+        .ok_or(Error::UnsupportedFeature("sa_size_attr"))?;
+    let in_bonus = tables.find_in(members, topo, &object.bonus, order, want, obj)?;
+    if let Some(size) = attr_u64(&object.bonus, order, in_bonus, obj)? {
+        return Ok(size);
+    }
+    let spill = read_spill(members, topo, object, order, obj)?
+        .ok_or_else(|| inconsistent("sa_no_size", obj))?;
+    let in_spill = tables.find_in(members, topo, &spill, order, want, obj)?;
+    attr_u64(&spill, order, in_spill, obj)?.ok_or_else(|| inconsistent("sa_no_size", obj))
+}
+
+/// A pre-SA object's size, from `zp_size` in the znode.
+fn znode_size(bonus: &[u8], order: EndianOrder, obj: u64) -> Result<u64> {
+    get_u64(bonus, ZNODE_SIZE_OFFSET, order).ok_or_else(|| inconsistent("znode_bonus", obj))
+}
+
+/// The logical size of the regular file whose dnode is `object`, wherever its
+/// dataset keeps it.
+pub(crate) fn file_size<R: BlockRead>(
+    members: &mut [PoolMember<R>],
+    topo: &Topology,
+    ds: &Dataset,
+    object: &ObjectDnode,
+    obj: u64,
+    order: EndianOrder,
+) -> Result<u64> {
+    match object.dnode.bonus_type {
+        DmuType::SystemAttribute => sa_size(members, topo, ds, object, obj, order),
+        DmuType::Znode => znode_size(&object.bonus, order, obj),
+        _ => Err(Error::UnsupportedFeature("sa_layout")),
+    }
 }
 
 /// A pre-SA symlink's declared length and, when it fits after the znode, the
 /// target itself from the bonus buffer.
 fn znode_link(bonus: &[u8], order: EndianOrder, obj: u64) -> Result<(usize, Option<&[u8]>)> {
-    let size =
-        get_u64(bonus, ZNODE_SIZE_OFFSET, order).ok_or_else(|| inconsistent("znode_bonus", obj))?;
+    let size = znode_size(bonus, order, obj)?;
     let len = usize::try_from(size)
         .ok()
         .filter(|len| *len <= MAX_SYMLINK_BYTES)
@@ -563,5 +641,74 @@ mod tests {
             7,
         );
         assert_eq!(found, Ok(None));
+    }
+
+    const UID: u16 = 7;
+
+    /// A bonus buffer for `layout` whose 8-byte attributes carry the values
+    /// given, with the header the layout needs (no variable-length attribute).
+    fn fixed_bonus(layout: &[(u16, u64)]) -> Vec<u8> {
+        let hdrsz = 8;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&SA_MAGIC.to_le_bytes());
+        buf.extend_from_slice(&(((hdrsz / 8) as u16) << 10 | 9).to_le_bytes());
+        buf.resize(hdrsz, 0);
+        for (_, value) in layout {
+            buf.extend_from_slice(&value.to_le_bytes());
+        }
+        buf
+    }
+
+    fn size_in(layout: &[(u16, u64)]) -> Result<Option<u64>> {
+        let buf = fixed_bonus(layout);
+        let (_, hdrsz) = sa_header(&buf, EndianOrder::Little, 7).unwrap().unwrap();
+        let attrs: Vec<u16> = layout.iter().map(|(attr, _)| *attr).collect();
+        let mut registered = registry();
+        registered.insert(UID, 8);
+        let range = locate_attr(
+            &buf,
+            EndianOrder::Little,
+            hdrsz,
+            &attrs,
+            &registered,
+            SIZE,
+            7,
+        )?;
+        attr_u64(&buf, EndianOrder::Little, range, 7)
+    }
+
+    /// A file whose attributes were rewritten after creation can lay `ZPL_SIZE`
+    /// anywhere; offset 8 holds whatever comes second.
+    #[test]
+    fn size_is_found_wherever_the_layout_puts_it() {
+        assert_eq!(size_in(&[(MODE, 0o100_644), (SIZE, 4096)]), Ok(Some(4096)));
+        assert_eq!(
+            size_in(&[(MODE, 0o100_644), (UID, 1000), (SIZE, 777)]),
+            Ok(Some(777))
+        );
+        assert_eq!(
+            size_in(&[(UID, 1000), (MODE, 0o100_644), (SIZE, 1 << 33)]),
+            Ok(Some(1 << 33))
+        );
+        assert_eq!(size_in(&[(MODE, 0o100_644), (UID, 1000)]), Ok(None));
+    }
+
+    #[test]
+    fn a_size_attribute_that_is_not_eight_bytes_is_refused() {
+        assert_eq!(
+            attr_u64(&[0; 16], EndianOrder::Little, Some(0..4), 7),
+            Err(inconsistent("sa_size_len", 7))
+        );
+        assert_eq!(
+            attr_u64(&[0; 4], EndianOrder::Little, Some(0..8), 7),
+            Err(inconsistent("sa_attr_oob", 7))
+        );
+    }
+
+    #[test]
+    fn a_znode_keeps_the_file_size_at_zp_size() {
+        let bonus = znode_bonus(123_456, ZNODE_PHYS_SIZE);
+        assert_eq!(znode_size(&bonus, EndianOrder::Little, 9), Ok(123_456));
+        assert!(znode_size(&bonus[..85], EndianOrder::Little, 9).is_err());
     }
 }

@@ -29,10 +29,9 @@
 #                     of read_link, never tried against real ZFS.
 #   real_pre_sa       A dataset created with ZPL version 4 (before system
 #                     attributes): Directories and symlinks (target in the znode
-#                     bonus and in the first data block). Regular files are not
-#                     readable yet; the manifest says so and the test requires
-#                     the typed sa_layout error, never wrong bytes. Closes the
-#                     znode symlink paths.
+#                     bonus and in the first data block) and one regular file, whose
+#                     size lives in the znode. Closes the znode symlink and
+#                     file-size paths.
 #   real_many_datasets  rpool/ROOT/pve-1 plus more than 256 children of
 #                     rpool/data (filesystems and volumes), bootfs set. The
 #                     test requires bootfs() to name ROOT/pve-1 and datasets()

@@ -240,51 +240,6 @@ pub(crate) fn resolve_path<R: BlockRead>(
     })
 }
 
-/// SA (System Attributes) bonus magic (`0x2F505A`).
-const SA_MAGIC: u32 = 0x002F_505A;
-/// Byte offset of `ZPL_SIZE` within the SA data. ZFS `zfs_mknode` writes znode
-/// attributes in a fixed creation order whose first two are always `ZPL_MODE`
-/// (8 bytes) then `ZPL_SIZE` — verified against the on-disk SA LAYOUTS (layout 2
-/// = [MODE, SIZE, GEN, UID, GID, …]). So `SIZE` is at SA-data offset 8 for every
-/// file/dir/symlink layout, regardless of the variable-length DACL that follows.
-/// (A general SA_ATTRS layout walk is a later refinement; this fixed offset is
-/// correct for any stock ZFS-created file.)
-const SA_SIZE_OFFSET_STD: usize = 8;
-
-/// Extract a regular file's logical size from its SA bonus buffer. v0.1 assumes
-/// the standard ZPL attribute layout (the only one a stock `/boot` file uses);
-/// parsing the SA_ATTRS registry for arbitrary layouts is a later refinement.
-pub(crate) fn sa_file_size(bonus: &[u8], order: EndianOrder) -> Result<u64> {
-    let unsupported = Error::UnsupportedFeature("sa_layout");
-    let magic_bytes = bonus.first_chunk::<4>().ok_or(unsupported.clone())?;
-    let magic = match order {
-        EndianOrder::Big => u32::from_be_bytes(*magic_bytes),
-        EndianOrder::Little => u32::from_le_bytes(*magic_bytes),
-    };
-    if magic != SA_MAGIC {
-        return Err(unsupported);
-    }
-    let info_bytes = bonus
-        .get(4..)
-        .and_then(<[u8]>::first_chunk::<2>)
-        .ok_or(unsupported.clone())?;
-    let layout_info = match order {
-        EndianOrder::Big => u16::from_be_bytes(*info_bytes),
-        EndianOrder::Little => u16::from_le_bytes(*info_bytes),
-    };
-    // High 6 bits of layout_info hold the SA header size in 8-byte units.
-    let hdrsz = usize::from((layout_info >> 10) & 0x3f) * 8;
-    let off = hdrsz + SA_SIZE_OFFSET_STD;
-    let size_bytes = bonus
-        .get(off..)
-        .and_then(<[u8]>::first_chunk::<8>)
-        .ok_or(unsupported)?;
-    Ok(match order {
-        EndianOrder::Big => u64::from_be_bytes(*size_bytes),
-        EndianOrder::Little => u64::from_le_bytes(*size_bytes),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use alloc::vec;
