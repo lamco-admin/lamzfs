@@ -331,8 +331,7 @@ fn fat_entries_raw<R: BlockRead>(
     // A freed leaf leaves a hole (`zap_shrink_enabled` collapses empty ones), so
     // a hole doesn't end the directory: Walk to the last block ID the dnode
     // declares.
-    let last = zap_dnode.max_block_id.min(MAX_ZAP_LEAF_BLOCKS - 1);
-    for blkid in 1..=last {
+    for blkid in leaf_block_ids(zap_dnode.max_block_id)? {
         let Some(block) = read_dnode_block(members, topo, zap_dnode, blkid, order)? else {
             continue;
         };
@@ -341,6 +340,19 @@ fn fat_entries_raw<R: BlockRead>(
         }
     }
     Ok(out)
+}
+
+/// The block IDs of a fat ZAP's leaves, after the header block. Block IDs past
+/// the cap aren't walked, and saying so beats listing a directory with its later
+/// entries missing.
+fn leaf_block_ids(max_block_id: u64) -> Result<core::ops::RangeInclusive<u64>> {
+    if max_block_id >= MAX_ZAP_LEAF_BLOCKS {
+        return Err(Error::Inconsistent {
+            token: "zap_blocks_cap",
+            where_: Location::Zap { obj: 0 },
+        });
+    }
+    Ok(1..=max_block_id)
 }
 
 /// What one fat-ZAP listing has taken so far.
@@ -779,6 +791,19 @@ mod tests {
                 "byte {at}"
             );
         }
+    }
+
+    #[test]
+    fn a_fat_zap_that_declares_more_blocks_than_the_cap_is_an_error() {
+        assert_eq!(leaf_block_ids(0).unwrap().next(), None);
+        assert_eq!(leaf_block_ids(MAX_ZAP_LEAF_BLOCKS - 1), Ok(1..=65_535));
+        assert_eq!(
+            leaf_block_ids(MAX_ZAP_LEAF_BLOCKS),
+            Err(Error::Inconsistent {
+                token: "zap_blocks_cap",
+                where_: Location::Zap { obj: 0 },
+            })
+        );
     }
 
     #[test]
