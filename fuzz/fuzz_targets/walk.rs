@@ -53,12 +53,6 @@ fuzz_target!(|data: &[u8]| {
             let _ = zfs.exists(&[], &[text]);
         }
         match e.kind {
-            // Read the file: full and a window (resolve + size + block read +
-            // decompress, plus the read_at offset/clamp arithmetic).
-            EntryKind::Regular | EntryKind::Symlink | EntryKind::Other => {
-                let _ = zfs.read_raw(&[], &[name]);
-                let _ = zfs.read_at_raw(&[], &[name], 1, 64);
-            }
             EntryKind::Directory => {
                 // Nested listing within the root dataset (resolve + list_dir).
                 let _ = zfs.read_dir_raw(&[], &[name]);
@@ -67,6 +61,12 @@ fuzz_target!(|data: &[u8]| {
                 if let Some(text) = e.name() {
                     let _ = zfs.read_dir(&[text], &[]);
                 }
+            }
+            // Read the file: full and a window (resolve + size + block read +
+            // decompress, plus the read_at offset/clamp arithmetic).
+            _ => {
+                let _ = zfs.read_raw(&[], &[name]);
+                let _ = zfs.read_at_raw(&[], &[name], 1, 64);
             }
         }
     }
