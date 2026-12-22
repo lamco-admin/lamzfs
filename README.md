@@ -120,7 +120,15 @@ kernel is the oracle: Every file must hash to what the kernel wrote, and every
 refused layout must fail with its named token. `tests/fixtures/regen.sh` builds
 the original `compatibility=grub2` pools and `tests/fixtures/regen-installer.sh`
 the installer-shaped and refused ones (both need the ZFS kernel module and
-sudo). Three fuzz targets live in `fuzz/`.
+sudo). `tests/make-real-pools.sh` builds the pools for the cases the first two
+don't reach, and `tests/fixtures/REAL-POOLS.md` records how the committed set
+was made: OpenZFS 2.3.9 on Debian 13, with `zdb` output as the second oracle.
+They cover RAID-Z1 with multi-MiB files read healthy and with each member
+missing (including blocks in odd mebibytes, where parity and the first data
+column trade places), symlinks in a spill block and in a pre-SA dataset, 704
+datasets with `bootfs`, a directory that lost leaves, a dedup pool, and a
+RAID-Z1 pool with its first labels zeroed or destroyed. Four fuzz targets live
+in `fuzz/`.
 
 ## Basis
 

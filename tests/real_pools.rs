@@ -188,9 +188,17 @@ fn real_zfs_pools_read_back_as_the_kernel_wrote_them() {
         return;
     };
     assert_ne!(fixtures.len(), 0);
+    // Every pool is tried, so one failure doesn't hide the others.
+    let mut failed = Vec::new();
     for fx in &fixtures {
-        check(fx);
+        let name = fx["name"].as_str().unwrap().to_string();
+        let outcome = std::panic::catch_unwind(|| check(fx));
+        eprintln!("{name}: {}", if outcome.is_ok() { "ok" } else { "FAILED" });
+        if outcome.is_err() {
+            failed.push(name);
+        }
     }
+    assert!(failed.is_empty(), "failed: {failed:?}");
 }
 
 /// The harness on pools that exist today: Every readable installer fixture's
@@ -204,4 +212,72 @@ fn the_harness_reads_the_installer_fixtures() {
         checked += 1;
     }
     assert!(checked >= 3);
+}
+
+const LAB_NOTE_SHA256: &str = "0b2fc5988e3c9263930c000430f248121181b5b3dabd469564b35e8e73d6c600";
+const LAB_PATTERN_SHA256: &str = "4fcd6dd5b2a4179b18dfbbc423dd7cf931fd362300d519818541dc67be81ff89";
+
+fn label_variant(variant: &str) -> Vec<Vec<u8>> {
+    let fx = serde_json::json!({
+        "members": (0..3).map(|i| format!("real_labels.{variant}.{i}.img.zst")).collect::<Vec<_>>()
+    });
+    images(&fx)
+}
+
+/// One RAID-Z1 pool in four states of its labels, all written by OpenZFS 2.3.9
+/// (`tests/fixtures/REAL-POOLS.md`).
+#[test]
+fn real_pool_labels_that_are_damaged_still_import_and_a_destroyed_pool_doesnt() {
+    if !std::path::Path::new(&format!("{}/real_labels.clean.0.img.zst", fixtures_dir())).exists() {
+        eprintln!("skipped: no real_labels images");
+        return;
+    }
+    for variant in ["clean", "l0zeroed", "l0l1zeroed"] {
+        let mut zfs = import(&label_variant(variant), None);
+        let note = zfs.read(&["lab"], &["note.txt"]).unwrap();
+        assert_eq!(hex(&Sha256::digest(&note)), LAB_NOTE_SHA256, "{variant}");
+        let pattern = zfs.read(&["lab"], &["pattern.bin"]).unwrap();
+        assert_eq!(pattern.len(), 3_000_000, "{variant}");
+        assert_eq!(
+            hex(&Sha256::digest(&pattern)),
+            LAB_PATTERN_SHA256,
+            "{variant}"
+        );
+        assert_eq!(
+            zfs.read_link(&["lab"], &["link"]).unwrap(),
+            b"/lab/note.txt",
+            "{variant}"
+        );
+        assert_eq!(
+            zfs.bootfs().unwrap(),
+            Some(vec![String::from("lab")]),
+            "{variant}"
+        );
+        assert_eq!(zfs.pool_name(), "lamzr_labels", "{variant}");
+    }
+
+    let members = |images: &[Vec<u8>]| -> Vec<PoolMember<Mem>> {
+        images
+            .iter()
+            .map(|img| PoolMember {
+                reader: Mem(img.clone()),
+                device_size_bytes: img.len() as u64,
+            })
+            .collect()
+    };
+    let destroyed = label_variant("destroyed");
+    assert!(matches!(
+        Zfs::import(members(&destroyed)),
+        Err(Error::Unsupported("pool_destroyed"))
+    ));
+    let mut first = members(&destroyed).remove(0);
+    assert!(matches!(
+        lamzfs::peek_pool_id(&mut first),
+        Err(Error::Unsupported("pool_destroyed"))
+    ));
+    let mut clean = members(&label_variant("clean")).remove(0);
+    assert_eq!(
+        lamzfs::peek_pool_id(&mut clean).unwrap().name,
+        "lamzr_labels"
+    );
 }

@@ -16,9 +16,12 @@
 # 0:DVA:SIZE:r`, finds each data column's bytes in the members, and reports the
 # one slot left over as the parity column. The data columns are what zdb proves;
 # the parity slot is the only one left. Parity can't be checked here because the
-# random members don't hold consistent parity; the degraded-read test in
-# vdev.rs does that, and the real fixtures in the VM script (tests/make-real-pools.sh)
-# check it against ZFS-written parity.
+# random members don't hold consistent parity, and a XOR check can't tell the two
+# maps apart anyway (the XOR of the columns is the same under both). The degraded
+# reads of the real RAID-Z1 pool in tests/real_pools.rs are what prove the parity
+# slot: A block rebuilt from parity only verifies if parity is where the map says.
+# tests/vectors/raidz1-real-vectors.py does the same data-column comparison on that
+# pool, 12 blocks, with zdb 2.3.9.
 # Locate each RAID-Z1 column of a block by searching the members for the bytes
 # zdb -R returned, then check the parity column by XOR. Prints Rust test vectors.
 import subprocess, os, sys

@@ -17,7 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   blocks are unaffected because their parity equals their data). Degraded reads
   were wrong in the same blocks. The vectors in the tests are the columns that
   `zdb -R` returned for 28 blocks across four mebibytes of a RAID-Z1 pool, and
-  `tests/vectors/raidz1-zdb-vectors.py` regenerates them.
+  `tests/vectors/raidz1-zdb-vectors.py` regenerates them. A RAID-Z1 pool built
+  by OpenZFS 2.3.9 confirms it: Of 12 multi-sector blocks checked against
+  `zdb -R`, the 6 in even mebibytes match the plain map and the 6 in odd ones
+  match only the swapped map, and every file in the pool (6 MiB kernel,
+  initrds, a 1 MiB-record file) reads byte-exact healthy and with each member
+  missing in turn, which needs the parity where the map puts it.
 - **Holes written by `hole_birth`.** A pointer with no DVA but with its birth
   time and sizes set (what OpenZFS writes for a freed or never-written range
   when `hole_birth` is active, as in a directory that lost leaves) was read as
@@ -98,11 +103,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Testing
 
-- `tests/make-real-pools.sh` builds the pools the synthetic tests stand in for
-  (RAID-Z1 with multi-MiB files, symlinks in a spill block, a pre-SA dataset,
-  hundreds of datasets with `bootfs`, a directory that lost leaves, dedup) on a
-  machine with the ZFS module, and `tests/real_pools.rs` checks them once the
-  manifest exists. The same checks already run on the installer fixtures.
+- Real-pool evidence from OpenZFS 2.3.9 (Debian 13, file-backed vdevs; how it
+  was made is in `tests/fixtures/REAL-POOLS.md`). `tests/make-real-pools.sh`
+  built the pools the synthetic tests stand in for, and `tests/real_pools.rs`
+  reads every one against what the kernel wrote: RAID-Z1 with multi-MiB files
+  healthy and with each member missing, `read_link` on spill-block and pre-SA
+  symlinks, `bootfs()` and `datasets()` on a pool with 704 datasets, a
+  directory that lost leaves (all 30 live entries listed), a dedup pool, and a
+  RAID-Z1 pool with its first label, or its first two, zeroed (imports) and a
+  destroyed one (refused with `pool_destroyed`). `bootfs` on disk is the
+  dataset's object number, as `bootfs()` assumes. The fixtures are not in the
+  published crate.
 
 ## [0.1.4] - 2026-10-15
 

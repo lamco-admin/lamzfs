@@ -7,8 +7,8 @@
 //! devices. For a single leaf there is one copy; for a mirror every child holds
 //! the same bytes, so a child that fails its checksum is retried against the next
 //! (the read side of ZFS self-healing). RAIDZ1 stripes data across columns; the
-//! healthy read concatenates the data columns (degraded-mode XOR reconstruction
-//! is a follow-up). raidz2/3 and dRAID are rejected at import.
+//! healthy read concatenates the data columns, and a missing or failing column is
+//! rebuilt by XOR against parity. raidz2/3 and dRAID are rejected at import.
 
 use alloc::{vec, vec::Vec};
 
