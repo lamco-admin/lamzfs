@@ -7,124 +7,73 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
+### Added
 
-- **RAID-Z1 reads of multi-sector blocks in odd mebibytes.** In every odd
-  mebibyte of the vdev, the parity column and the first data column trade
-  places; the column map kept parity first everywhere, so a block of two or
-  more sectors there failed with `ChecksumMismatch { what: "raidz_unrecoverable" }`
-  (a kernel or initrd of a few megabytes on RAID-Z1 hits it; single-sector
-  blocks are unaffected because their parity equals their data). Degraded reads
-  were wrong in the same blocks. The vectors in the tests are the columns that
-  `zdb -R` returned for 28 blocks across four mebibytes of a RAID-Z1 pool, and
-  `tests/vectors/raidz1-zdb-vectors.py` regenerates them. A RAID-Z1 pool built
-  by OpenZFS 2.3.9 confirms it: Of 12 multi-sector blocks checked against
-  `zdb -R`, the 6 in even mebibytes match the plain map and the 6 in odd ones
-  match only the swapped map, and every file in the pool (6 MiB kernel,
-  initrds, a 1 MiB-record file) reads byte-exact healthy and with each member
-  missing in turn, which needs the parity where the map puts it.
-- **Holes written by `hole_birth`.** A pointer with no DVA but with its birth
-  time and sizes set (what OpenZFS writes for a freed or never-written range
-  when `hole_birth` is active, as in a directory that lost leaves) was read as
-  a block and failed with `Inconsistent("bp_no_readable_copy")`. It's a hole
-  now, at the top of a dnode and at every indirect level, so it reads as zeros
-  in a file and ends no listing early. The synthetic tests of the leaf walk
-  hadn't used this encoding.
-- **Two panics on crafted metadata.** A ZAP object whose block is shorter than
-  8 bytes (an embedded block pointer can declare 4) panicked on the slice that
-  reads the block type; it's now `Inconsistent("zap_short")`. A RAID-Z block
-  offset near the top of the range overflowed the column offset arithmetic,
-  which panics where overflow checks are on and wraps silently where they
-  aren't; the column map now refuses it with `Inconsistent("raidz_geom")`.
-- **Large directories.** A fat-ZAP listing stopped at the first block ID that
-  read as a hole, so every entry in a later leaf vanished with no error (and a
-  path lookup reported the file as not found). A freed leaf leaves such a hole.
-  The walk now covers every block ID up to the dnode's last, up to 65,536.
-- **Memory a crafted directory can claim.** Every entry of a leaf could claim
-  a huge name and value over one shared chunk chain. One 128 KiB block cost
-  275 MiB. A name is now at most 1,024 bytes, a value at most 64 KiB, the
-  names and values of one listing at most 32 MiB, and a listing at most
-  262,144 entries (one leaf pointed to from many block IDs listed its entries
-  once per ID). Past a limit the listing is `Inconsistent` with the token
-  `zap_entry_size`, `zap_bytes_cap` or `zap_entries_cap`. Buffers are
-  allocated fallibly, so running out is `OutOfMemory` and not an abort.
-- **Import trusted one label of one member.** The pool config came from the
-  first label of the first member only, so a zeroed or overwritten first label
-  (a partition table or boot block written over it) failed an otherwise sound
-  pool with `BadLabel(BadChecksum)`, and a mirror member whose first label was
-  bad wasn't found. Import and `peek_pool_id` now read all four labels of
-  every member, take the config with the highest `txg`, and find a member by
-  its GUID in any of its labels.
-- **A destroyed pool was imported.** The label's `state` was never read, so
-  devices of a pool the owner had destroyed offered their old kernel. A pool
-  whose newest config says destroyed now fails with `Unsupported("pool_destroyed")`
-  from `Zfs::import` and `peek_pool_id`. An exported pool still imports.
-
-### Behavior change
-
-- **`datasets()` order.** The list is now breadth-first, and that order is
-  guaranteed and documented: The root dataset first, parents before children,
-  depth never decreasing. It was depth-first (the last-found subtree first,
-  despite the documentation saying breadth-first), so code that read the old
-  order will see a different one. Siblings stay in their directory ZAP's order,
-  which is stable for a pool but unspecified. The reason is the limit: With
-  more datasets than `MAX_DATASETS`, breadth-first drops the deepest ones
-  instead of a whole subtree chosen by ZAP order, so `rpool/ROOT/pve-1` isn't
-  lost to a thousand volumes under `rpool/data`.
+- `Zfs::bootfs` returns the pool's `bootfs` dataset as its path under the pool
+  root (`[]` is the root dataset), or `None` when the property isn't set. It
+  names the dataset by walking up from it, so a host with thousands of virtual
+  machine disks opens its root dataset without listing them.
+- `Zfs::read_link` returns a symlink's target as the bytes OpenZFS stored, at
+  most `MAX_SYMLINK_BYTES` (4,096). It reads targets held in the bonus buffer,
+  in a spill block, and after the znode in a dataset from before system
+  attributes; a path that isn't a link is `NotASymlink`.
 
 ### Changed
 
-- `MAX_DATASETS` is 8,192, up from 256. A Proxmox host with one zvol per
-  virtual machine disk reached 256 and `datasets()` dropped the rest without
-  saying so, `rpool/ROOT/pve-1` among them depending on the ZAP order.
-  Past the limit the deepest datasets are the ones left out (see the order
-  change above).
-- The last eight production `unwrap`s (the system-attribute size reads in
-  `dataset.rs` and the length prefixes in the LZ4 and zstd decoders) read their fixed-size
-  fields with `first_chunk` and `split_first_chunk`, so a short buffer is an
-  error and no library code can panic on an unwrap. The LZ4 and zstd prefix
-  lengths no longer add to a constant before bounds checking.
+- `Zfs::datasets` lists breadth-first, as its documentation always said: The
+  root dataset first, parents before children, depth never decreasing. It was
+  depth-first, so code that depended on that order sees a different one.
+  Siblings keep their directory ZAP's order, which is stable for a pool but
+  unspecified.
+- `MAX_DATASETS` is 8,192, up from 256. A Proxmox host with a zvol per virtual
+  machine disk reached 256 and `datasets()` dropped the rest without saying so.
+  Past the limit the deepest datasets are the ones left out, so
+  `rpool/ROOT/pve-1` isn't lost to a thousand volumes under `rpool/data`.
+- A pool whose newest config says it was destroyed is refused with
+  `Unsupported("pool_destroyed")` by `Zfs::import` and `peek_pool_id`. Devices
+  of a destroyed pool used to import and offer their old kernel. An exported
+  pool still imports.
 
-### Added
+### Fixed
 
-- **`Zfs::bootfs`.** The pool's `bootfs` dataset as its path components under
-  the pool root (`[]` is the root dataset), or `None` when the property isn't
-  set. It reads the property from `pool_props` and names the dataset by walking
-  its directory up to the root, so the cost is the dataset's depth, not the
-  number of datasets. The path goes straight into `read_dir`, `stat`, `read`
-  and `read_link`. A bootloader can use it to open the root dataset without
-  listing the pool, which on a host with thousands of virtual machine disks
-  means not walking every one of them at boot.
-- **Symlink targets.** `Zfs::read_link` returns the target of a symlink as the
-  bytes OpenZFS stored, at most `MAX_SYMLINK_BYTES` (4096, `PATH_MAX`); a path
-  that isn't a link is `NotASymlink`. On a dataset with system attributes the
-  target is the `ZPL_SYMLINK` attribute, which sits in the bonus buffer when it
-  fits and in the spill block when it doesn't. It comes after other
-  variable-length attributes (an ACL), so no fixed offset finds it: The reader
-  walks the dataset's `SA_ATTRS` registry and layouts, then the buffer's length
-  table. A dataset from before system attributes keeps the target after the
-  znode in the bonus buffer, or in the first data block, and both read too. A
-  declared length past the cap, a header that doesn't match its layout, and
-  attributes that run past the buffer are errors. The `link` fuzz target covers
-  it, and `tests/symlinks.rs` reads the link in every readable fixture pool.
-- The fuzz targets read sparse pool images (only the non-zero 4 KiB blocks), so
-  they can be seeded from the real pool fixtures, and CI now runs each target
-  weekly and on every PR instead of only building it. CI also denies `unwrap`,
-  `expect`, `panic!`, `todo!` and `unreachable!` in library code.
+- RAID-Z1 blocks of two or more sectors failed with `ChecksumMismatch` in every
+  odd mebibyte of the vdev, because parity and the first data column trade
+  places there and the column map kept parity first. A kernel or initrd of a few
+  megabytes hit it, and degraded reads were wrong in the same blocks. Pools
+  that OpenZFS 2.3.9 wrote now read byte-exact, healthy and with each member
+  missing in turn.
+- Import trusted one label of one member. A zeroed or overwritten first label
+  failed a sound pool with `BadLabel(BadChecksum)`, and a mirror member whose
+  first label was bad wasn't found. Import and `peek_pool_id` now read all four
+  labels of every member, take the config with the highest `txg`, and find a
+  member by its GUID in any label.
+- A pointer with no DVA but a birth time and sizes set, which OpenZFS writes
+  for a freed or never-written range when `hole_birth` is active, failed with
+  `Inconsistent("bp_no_readable_copy")`. It's a hole now at every level, so it
+  reads as zeros in a file and ends no listing early.
+- A large directory's listing stopped at the first leaf that read as a hole, so
+  every later entry vanished without an error and a lookup reported the file as
+  missing. The walk now covers every leaf the directory declares, up to 65,536.
 
-### Testing
+### Hardening
 
-- Real-pool evidence from OpenZFS 2.3.9 (Debian 13, file-backed vdevs; how it
-  was made is in `tests/fixtures/REAL-POOLS.md`). `tests/make-real-pools.sh`
-  built the pools the synthetic tests stand in for, and `tests/real_pools.rs`
-  reads every one against what the kernel wrote: RAID-Z1 with multi-MiB files
-  healthy and with each member missing, `read_link` on spill-block and pre-SA
-  symlinks, `bootfs()` and `datasets()` on a pool with 704 datasets, a
-  directory that lost leaves (all 30 live entries listed), a dedup pool, and a
-  RAID-Z1 pool with its first label, or its first two, zeroed (imports) and a
-  destroyed one (refused with `pool_destroyed`). `bootfs` on disk is the
-  dataset's object number, as `bootfs()` assumes. The fixtures are not in the
-  published crate.
+- A ZAP block shorter than 8 bytes and a RAID-Z block offset near the top of
+  the range panicked or overflowed. They're now `Inconsistent("zap_short")`
+  and `Inconsistent("raidz_geom")`.
+- A crafted directory leaf could claim a huge name and value over one shared
+  chunk chain, so one 128 KiB block cost 275 MiB. A name is at most 1,024
+  bytes, a value at most 64 KiB, one listing at most 32 MiB and 262,144
+  entries; past a limit the error is `zap_entry_size`, `zap_bytes_cap` or
+  `zap_entries_cap`, and running out of memory is `OutOfMemory`.
+- The last eight production `unwrap`s read their fixed-size fields with
+  `first_chunk` and `split_first_chunk`, so no library code unwraps. CI denies
+  `unwrap`, `expect`, `panic!`, `todo!` and `unreachable!` in the library.
+- The fuzz targets read sparse images of the real pools, and CI runs each
+  target on every pull request and weekly instead of only building it. Test
+  fixtures now include pools OpenZFS 2.3.9 wrote (RAID-Z1 with multi-MiB files,
+  spill-block and pre-SA symlinks, 704 datasets with `bootfs`, a directory that
+  lost leaves, a dedup pool, and RAID-Z1 pools with zeroed or destroyed
+  labels), checked against `zdb`. The fixtures aren't in the published crate.
 
 ## [0.1.4] - 2026-10-15
 
