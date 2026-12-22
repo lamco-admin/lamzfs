@@ -88,9 +88,13 @@ pub use error::{Error, LabelReason, Location};
 /// The kind of a directory entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryKind {
+    /// A regular file.
     Regular,
+    /// A directory.
     Directory,
+    /// A symbolic link; [`Zfs::read_link`] returns its target.
     Symlink,
+    /// Anything else (a device node, socket or FIFO).
     Other,
 }
 
@@ -98,8 +102,11 @@ pub enum EntryKind {
 /// selected dataset.
 #[derive(Debug, Clone)]
 pub struct DirEntry {
+    /// The entry's name, exactly as stored.
     pub name: String,
+    /// What the entry is, from the file type in the directory's value.
     pub kind: EntryKind,
+    /// The ZFS object number of the entry within its dataset.
     pub object_id: u64,
 }
 
@@ -119,7 +126,9 @@ const DIRENT_OBJ_MASK: u64 = (1 << 48) - 1;
 /// logical size in bytes (0 for non-files).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stat {
+    /// What the path is.
     pub kind: EntryKind,
+    /// The logical size in bytes of a regular file, 0 for anything else.
     pub size: u64,
 }
 
@@ -127,7 +136,9 @@ pub struct Stat {
 /// without a full import — used to group members into pools before import.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolId {
+    /// The pool's GUID, the same for every member of the pool.
     pub guid: u64,
+    /// The pool's name.
     pub name: String,
 }
 
