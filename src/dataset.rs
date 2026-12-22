@@ -11,7 +11,10 @@ use crate::{
     file::with_decoder,
     phys::{Dnode, DslDataSet, DslDirectory, EndianOrder},
     vdev::Topology,
-    walk::{read_object, read_object_dnode, read_objset, zap_entries, zap_lookup},
+    walk::{
+        read_object, read_object_dnode, read_objset, zap_entries, zap_entries_raw, zap_lookup,
+        zap_lookup_raw,
+    },
 };
 
 /// Object 1 of the MOS — the object directory (a ZAP) mapping pool-level names.
@@ -196,17 +199,18 @@ pub(crate) fn root_dir_obj<R: BlockRead>(
     zap_lookup(members, topo, &master, "ROOT", order)?.ok_or(Error::NotFound { component: "ROOT" })
 }
 
-/// List a directory object's entries: `(name, value)` where the ZPL packs the
-/// object number in the low 48 bits and the file type in the high bits.
+/// List a directory object's entries: `(name, value)` where the name is bytes as
+/// stored and the ZPL packs the object number in the low 48 bits and the file
+/// type in the high bits.
 pub(crate) fn list_dir<R: BlockRead>(
     members: &mut [PoolMember<R>],
     topo: &Topology,
     dataset: &Dataset,
     dir_obj: u64,
     order: EndianOrder,
-) -> Result<Vec<(String, u64)>> {
+) -> Result<Vec<(Vec<u8>, u64)>> {
     let dir = read_object_dnode(members, topo, &dataset.meta_dnode, dir_obj, order)?;
-    zap_entries(members, topo, &dir, order)
+    zap_entries_raw(members, topo, &dir, order)
 }
 
 /// ZPL packs the object number in the low 48 bits of a directory-entry value.
@@ -220,13 +224,13 @@ pub(crate) fn resolve_path<R: BlockRead>(
     topo: &Topology,
     dataset: &Dataset,
     order: EndianOrder,
-    components: &[&str],
+    components: &[&[u8]],
 ) -> Result<(u64, u64)> {
     let mut dir_obj = root_dir_obj(members, topo, dataset, order)?;
     let mut result = None;
     for (i, comp) in components.iter().enumerate() {
         let dir = read_object_dnode(members, topo, &dataset.meta_dnode, dir_obj, order)?;
-        let value = zap_lookup(members, topo, &dir, comp, order)?
+        let value = zap_lookup_raw(members, topo, &dir, comp, order)?
             .ok_or(Error::NotFound { component: "path" })?;
         let obj = value & DIRENT_OBJ_MASK;
         if i + 1 == components.len() {

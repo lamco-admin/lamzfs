@@ -160,11 +160,20 @@ pub(crate) fn dnode(
 
 /// A micro-ZAP block of `(name, value)` entries, in whole sectors.
 pub(crate) fn micro_zap(entries: &[(&str, u64)]) -> Vec<u8> {
+    let raw: Vec<(&[u8], u64)> = entries
+        .iter()
+        .map(|(name, value)| (name.as_bytes(), *value))
+        .collect();
+    micro_zap_bytes(&raw)
+}
+
+/// A micro-ZAP block whose names are arbitrary bytes (at most 49).
+pub(crate) fn micro_zap_bytes(entries: &[(&[u8], u64)]) -> Vec<u8> {
     let mut block = words(&[0x8000_0000_0000_0003, 1, 0, 0, 0, 0, 0, 0]);
     for (name, value) in entries {
         let mut entry = words(&[*value]);
         entry.extend([0u8; 6]);
-        let mut padded = name.as_bytes().to_vec();
+        let mut padded = name.to_vec();
         padded.resize(50, 0);
         entry.extend(padded);
         block.extend(entry);

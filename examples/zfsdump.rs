@@ -106,13 +106,17 @@ fn print_listing<R: BlockRead>(zfs: &mut Zfs<R>, ds: &[&str], entries: &[DirEntr
             EntryKind::Symlink => "link",
             _ => "??? ",
         };
+        // The name is shown escaped when it isn't text, and read by its bytes.
+        let shown = e
+            .name()
+            .map_or_else(|| format!("{:?}", e.name_bytes()), str::to_owned);
         if e.kind == EntryKind::Regular {
-            match zfs.read(ds, &[e.name.as_str()]) {
-                Ok(data) => println!("  {tag} {:>10}  {}", data.len(), e.name),
-                Err(err) => println!("  {tag} {:>10}  {}  (read error: {err:?})", "-", e.name),
+            match zfs.read_raw(ds, &[e.name_bytes()]) {
+                Ok(data) => println!("  {tag} {:>10}  {shown}", data.len()),
+                Err(err) => println!("  {tag} {:>10}  {shown}  (read error: {err:?})", "-"),
             }
         } else {
-            println!("  {tag} {:>10}  {}", "-", e.name);
+            println!("  {tag} {:>10}  {shown}", "-");
         }
     }
 }

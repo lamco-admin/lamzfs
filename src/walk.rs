@@ -12,7 +12,7 @@ use crate::{
     file::{read_dnode_block, read_dnode_range, with_decoder},
     phys::{
         BlockPointer, Dnode, EndianOrder, ObjectSet, ZapLeafChunkData, ZapLeafChunkEntry,
-        ZapLeafHeader, ZapMicroIterator,
+        ZapLeafHeader, ZapMicroEntry, ZapMicroHeader,
     },
     vdev::{read_block_pointer, Topology},
 };
@@ -197,16 +197,15 @@ fn decode_dnode(buf: &[u8], objnum: u64, order: EndianOrder) -> Result<Dnode> {
         })
 }
 
-/// Decode every entry of a micro-ZAP object into owned `(name, value)` pairs.
-/// (Fat ZAPs — only for very large directories — are not yet handled; the boot
-/// ZAPs this reader targets, the object directory / master node / small dirs,
-/// are micro.)
-pub(crate) fn zap_entries<R: BlockRead>(
+/// Every entry of a ZAP object, micro or fat, as `(name, value)` with the name
+/// as stored: ZFS only requires valid UTF-8 when the dataset sets `utf8only`,
+/// so a name is bytes and is never altered or dropped here.
+pub(crate) fn zap_entries_raw<R: BlockRead>(
     members: &mut [PoolMember<R>],
     topo: &Topology,
     zap_dnode: &Dnode,
     order: EndianOrder,
-) -> Result<Vec<(String, u64)>> {
+) -> Result<Vec<(Vec<u8>, u64)>> {
     let dbsz = (zap_dnode.data_block_size_sectors as usize) << 9;
     if dbsz == 0 {
         return Err(Error::Inconsistent {
@@ -240,6 +239,27 @@ pub(crate) fn zap_entries<R: BlockRead>(
 /// normalization flags).
 const MICRO_ZAP_RESERVED: core::ops::Range<usize> = 24..64;
 
+/// [`zap_entries_raw`] for the pool's own bookkeeping ZAPs (feature lists, the
+/// dataset tree, the SA registry), whose names are text: A name that isn't
+/// UTF-8 there is corruption, not a file name to preserve.
+pub(crate) fn zap_entries<R: BlockRead>(
+    members: &mut [PoolMember<R>],
+    topo: &Topology,
+    zap_dnode: &Dnode,
+    order: EndianOrder,
+) -> Result<Vec<(String, u64)>> {
+    zap_entries_raw(members, topo, zap_dnode, order)?
+        .into_iter()
+        .map(|(name, value)| {
+            let name = String::from_utf8(name).map_err(|_| Error::Inconsistent {
+                token: "zap_name_utf8",
+                where_: Location::Zap { obj: 0 },
+            })?;
+            Ok((name, value))
+        })
+        .collect()
+}
+
 /// First `u64` of a block, in the pool byte order; `None` for a block too
 /// short to hold one (an embedded block pointer can declare 4 bytes).
 fn block_type(block: &[u8], order: EndianOrder) -> Option<u64> {
@@ -251,7 +271,7 @@ fn block_type(block: &[u8], order: EndianOrder) -> Option<u64> {
 }
 
 /// Decode every entry of a single micro-ZAP block.
-fn micro_entries(block: &[u8], order: EndianOrder) -> Result<Vec<(String, u64)>> {
+fn micro_entries(block: &[u8], order: EndianOrder) -> Result<Vec<(Vec<u8>, u64)>> {
     // The header's last 40 bytes are reserved and written as zeros by every
     // format this reader knows. OpenZFS 2.5's TinyZAP (`com.hpe:tinyzap`, not
     // read-only compatible) reuses them. The block's checksum already verified,
@@ -263,18 +283,25 @@ fn micro_entries(block: &[u8], order: EndianOrder) -> Result<Vec<(String, u64)>>
     {
         return Err(Error::UnsupportedFeature("zap_micro_reserved"));
     }
+    let bad = |token| Error::Inconsistent {
+        token,
+        where_: Location::Zap { obj: 0 },
+    };
     with_decoder(block, order, |dec| {
-        let it = ZapMicroIterator::from_decoder(dec).map_err(|_| Error::Inconsistent {
-            token: "zap_micro",
-            where_: Location::Zap { obj: 0 },
-        })?;
+        ZapMicroHeader::from_decoder(dec).map_err(|_| bad("zap_micro"))?;
+        if dec.len() % ZapMicroEntry::SIZE != 0 {
+            return Err(bad("zap_micro"));
+        }
         let mut out = Vec::new();
-        for entry in it {
-            let entry = entry.map_err(|_| Error::Inconsistent {
-                token: "zap_entry",
-                where_: Location::Zap { obj: 0 },
-            })?;
-            out.push((String::from(entry.name), entry.value));
+        while !dec.is_empty() {
+            let entry = ZapMicroEntry::from_decoder(dec).map_err(|_| bad("zap_entry"))?;
+            let Some(entry) = entry else { continue };
+            let end = entry
+                .name
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(entry.name.len());
+            out.push((entry.name[..end].to_vec(), entry.value));
         }
         Ok(out)
     })
@@ -290,7 +317,7 @@ fn fat_entries<R: BlockRead>(
     zap_dnode: &Dnode,
     dbsz: usize,
     order: EndianOrder,
-) -> Result<Vec<(String, u64)>> {
+) -> Result<Vec<(Vec<u8>, u64)>> {
     Ok(fat_entries_raw(members, topo, zap_dnode, dbsz, order)?
         .into_iter()
         .map(|(name, value)| (name, value_as_u64(&value)))
@@ -314,7 +341,7 @@ fn fat_entries_raw<R: BlockRead>(
     zap_dnode: &Dnode,
     dbsz: usize,
     order: EndianOrder,
-) -> Result<Vec<(String, Vec<u8>)>> {
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let block_shift = dbsz.trailing_zeros();
     let hash_entries = 1usize << (block_shift - 5);
     let chunk_base = ZAP_LEAF_HEADER_SIZE + hash_entries * 2;
@@ -369,7 +396,7 @@ fn collect_leaf(
     nchunks: usize,
     order: EndianOrder,
     budget: &mut LeafBudget,
-    out: &mut Vec<(String, Vec<u8>)>,
+    out: &mut Vec<(Vec<u8>, Vec<u8>)>,
 ) -> Result<()> {
     let bad = || Error::Inconsistent {
         token: "zap_leaf_chunk",
@@ -412,7 +439,7 @@ fn collect_leaf(
             .iter()
             .position(|&b| b == 0)
             .unwrap_or(name_bytes.len());
-        let name = alloc::string::String::from_utf8_lossy(&name_bytes[..name_end]).into_owned();
+        let name = name_bytes[..name_end].to_vec();
 
         let value_bytes = collect_chunks(
             block,
@@ -489,13 +516,13 @@ pub(crate) fn zap_lookup_bytes<R: BlockRead>(
     if dbsz != 0 && block_type(&block0, order) == Some(ZAP_FAT_HEADER) {
         return Ok(fat_entries_raw(members, topo, zap_dnode, dbsz, order)?
             .into_iter()
-            .find(|(n, _)| n == name)
+            .find(|(n, _)| n == name.as_bytes())
             .map(|(_, v)| v));
     }
     Ok(zap_lookup(members, topo, zap_dnode, name, order)?.map(|v| v.to_be_bytes().to_vec()))
 }
 
-/// Look up one name in a micro-ZAP, returning its `u64` value (an object number).
+/// Look up one name in a ZAP, returning its `u64` value (an object number).
 pub(crate) fn zap_lookup<R: BlockRead>(
     members: &mut [PoolMember<R>],
     topo: &Topology,
@@ -503,7 +530,18 @@ pub(crate) fn zap_lookup<R: BlockRead>(
     name: &str,
     order: EndianOrder,
 ) -> Result<Option<u64>> {
-    Ok(zap_entries(members, topo, zap_dnode, order)?
+    zap_lookup_raw(members, topo, zap_dnode, name.as_bytes(), order)
+}
+
+/// [`zap_lookup`] for a name that is bytes, such as a file name.
+pub(crate) fn zap_lookup_raw<R: BlockRead>(
+    members: &mut [PoolMember<R>],
+    topo: &Topology,
+    zap_dnode: &Dnode,
+    name: &[u8],
+    order: EndianOrder,
+) -> Result<Option<u64>> {
+    Ok(zap_entries_raw(members, topo, zap_dnode, order)?
         .into_iter()
         .find(|(n, _)| n == name)
         .map(|(_, v)| v))
@@ -512,7 +550,7 @@ pub(crate) fn zap_lookup<R: BlockRead>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::synthetic_pool::{dnode, micro_zap, SyntheticPool};
+    use crate::synthetic_pool::{dnode, micro_zap, micro_zap_bytes, SyntheticPool};
 
     const LITTLE: EndianOrder = EndianOrder::Little;
 
@@ -588,7 +626,11 @@ mod tests {
 
         /// An entry with a short name and an 8-byte big-endian value.
         fn number(&mut self, name: &str, value: u64) {
-            let name_chunk = self.array(name.as_bytes(), name.len() + 1);
+            self.number_bytes(name.as_bytes(), value);
+        }
+
+        fn number_bytes(&mut self, name: &[u8], value: u64) {
+            let name_chunk = self.array(name, name.len() + 1);
             let value_chunk = self.array(&value.to_be_bytes(), 8);
             self.entry((name_chunk, name.len() + 1), (value_chunk, 8, 1));
         }
@@ -791,6 +833,98 @@ mod tests {
                 "byte {at}"
             );
         }
+    }
+
+    const BAD_A: &[u8] = b"caf\xe9";
+    const BAD_B: &[u8] = b"caf\xea";
+
+    #[test]
+    fn one_bad_name_does_not_break_a_lookup_of_another_in_a_micro_zap() {
+        let block = micro_zap_bytes(&[(BAD_A, 1), (b"good", 2), (BAD_B, 3)]);
+        let (mut members, topo, zap) = micro_zap_object(&block);
+        let found = zap_lookup(&mut members, &topo, &zap, "good", LITTLE);
+        assert_eq!(found, Ok(Some(2)));
+    }
+
+    #[test]
+    fn a_micro_zap_lists_names_that_are_not_utf8_exactly_as_stored() {
+        let block = micro_zap_bytes(&[(BAD_A, 1), (b"good", 2), (BAD_B, 3)]);
+        let (mut members, topo, zap) = micro_zap_object(&block);
+        let listed = zap_entries_raw(&mut members, &topo, &zap, LITTLE).unwrap();
+        let want: Vec<(Vec<u8>, u64)> = vec![
+            (BAD_A.to_vec(), 1),
+            (b"good".to_vec(), 2),
+            (BAD_B.to_vec(), 3),
+        ];
+        assert_eq!(listed, want);
+        assert_eq!(
+            zap_lookup_raw(&mut members, &topo, &zap, BAD_B, LITTLE),
+            Ok(Some(3))
+        );
+        assert_eq!(
+            zap_lookup_raw(&mut members, &topo, &zap, b"caf", LITTLE),
+            Ok(None)
+        );
+    }
+
+    /// The pool's own text ZAPs (features, datasets) keep refusing a name that
+    /// isn't text, with a typed error rather than a changed name.
+    #[test]
+    fn a_text_zap_with_a_name_that_is_not_utf8_is_an_error() {
+        let block = micro_zap_bytes(&[(BAD_A, 1)]);
+        let (mut members, topo, zap) = micro_zap_object(&block);
+        assert!(matches!(
+            zap_entries(&mut members, &topo, &zap, LITTLE),
+            Err(Error::Inconsistent {
+                token: "zap_name_utf8",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_fat_zap_lists_two_different_bad_names_as_two_names() {
+        let mut leaf = Leaf::new(FAT_BLOCK);
+        leaf.number_bytes(BAD_A, 1);
+        leaf.number_bytes(BAD_B, 2);
+        leaf.number_bytes(b"good", 3);
+        let blocks = [Some(fat_header(FAT_BLOCK)), Some(leaf.block)];
+        let (mut members, topo, zap) = fat_zap(&blocks, 14);
+        let listed = zap_entries_raw(&mut members, &topo, &zap, LITTLE).unwrap();
+        let want: Vec<(Vec<u8>, u64)> = vec![
+            (BAD_A.to_vec(), 1),
+            (BAD_B.to_vec(), 2),
+            (b"good".to_vec(), 3),
+        ];
+        assert_eq!(listed, want);
+        assert_eq!(
+            zap_lookup_raw(&mut members, &topo, &zap, BAD_A, LITTLE),
+            Ok(Some(1))
+        );
+        assert_eq!(
+            zap_lookup_raw(&mut members, &topo, &zap, BAD_B, LITTLE),
+            Ok(Some(2))
+        );
+    }
+
+    /// A name with the replacement character in it is a different name from
+    /// every byte string that merely decodes to it.
+    #[test]
+    fn a_name_holding_u_fffd_is_not_confused_with_a_bad_byte() {
+        let replacement = "caf\u{fffd}".as_bytes();
+        let mut leaf = Leaf::new(FAT_BLOCK);
+        leaf.number_bytes(replacement, 1);
+        leaf.number_bytes(BAD_A, 2);
+        let blocks = [Some(fat_header(FAT_BLOCK)), Some(leaf.block)];
+        let (mut members, topo, zap) = fat_zap(&blocks, 14);
+        assert_eq!(
+            zap_lookup_raw(&mut members, &topo, &zap, BAD_A, LITTLE),
+            Ok(Some(2))
+        );
+        assert_eq!(
+            zap_lookup_raw(&mut members, &topo, &zap, replacement, LITTLE),
+            Ok(Some(1))
+        );
     }
 
     #[test]

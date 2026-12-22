@@ -196,10 +196,10 @@ fn long_names_read() {
     let fx = fixture("longname");
     let ds = components(fx["dataset"].as_str().unwrap());
     let root = zfs.read_dir(&ds, &[]).unwrap();
-    assert!(root.iter().any(|e| e.name.len() == 300));
+    assert!(root.iter().any(|e| e.name_bytes().len() == 300));
     assert!(root
         .iter()
-        .any(|e| e.name.len() == 1000 && e.kind == EntryKind::Directory));
+        .any(|e| e.name_bytes().len() == 1000 && e.kind == EntryKind::Directory));
 }
 
 /// BLAKE3 checksums on data and metadata, keyed with the pool's checksum salt.

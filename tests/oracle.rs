@@ -106,7 +106,7 @@ fn single_lz4_read_dir_lists_catalog() {
     let owned = dataset_path(&fx);
     let path: Vec<&str> = owned.iter().map(String::as_str).collect();
     let entries = zfs.read_dir(&path, &[]).unwrap();
-    let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+    let names: Vec<&str> = entries.iter().map(|e| e.name().unwrap()).collect();
     for expected in [
         "vmlinuz-6.1.0-test",
         "initrd.img-6.1.0-test",
@@ -117,7 +117,13 @@ fn single_lz4_read_dir_lists_catalog() {
     ] {
         assert!(names.contains(&expected), "missing {expected} in {names:?}");
     }
-    let by = |n: &str| entries.iter().find(|e| e.name == n).unwrap().clone();
+    let by = |n: &str| {
+        entries
+            .iter()
+            .find(|e| e.name() == Some(n))
+            .unwrap()
+            .clone()
+    };
     assert_eq!(by("loader").kind, EntryKind::Directory);
     assert_eq!(by("big.bin").kind, EntryKind::Regular);
     assert_eq!(by("vmlinuz").kind, EntryKind::Symlink);
@@ -125,9 +131,9 @@ fn single_lz4_read_dir_lists_catalog() {
     // Nested read_dir: list the `loader/entries` subdirectory within the dataset.
     let nested = zfs.read_dir(&path, &["loader", "entries"]).unwrap();
     assert!(
-        nested.iter().any(|e| e.name == "test.conf"),
+        nested.iter().any(|e| e.name() == Some("test.conf")),
         "loader/entries should contain test.conf, got {:?}",
-        nested.iter().map(|e| e.name.as_str()).collect::<Vec<_>>()
+        nested.iter().map(|e| e.name().unwrap()).collect::<Vec<_>>()
     );
 
     // stat: a regular file reports its size; a directory reports kind only.
@@ -328,4 +334,30 @@ fn assert_files_read_with_members(name: &str, keep: &[usize]) {
 fn a_mirror_with_one_member_missing_reads_byte_exact() {
     assert_files_read_with_members("mirror_lz4", &[0]);
     assert_files_read_with_members("mirror_lz4", &[1]);
+}
+
+/// A listed name reads back through its bytes, and the text and byte
+/// accessors agree for a name that is UTF-8.
+#[test]
+fn a_listed_name_reads_through_its_bytes() {
+    let (mut zfs, fx) = import("single_lz4");
+    let owned = dataset_path(&fx);
+    let ds: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let entries = zfs.read_dir(&ds, &[]).unwrap();
+    let raw_entries = zfs.read_dir_raw(&ds, &[]).unwrap();
+    assert_eq!(entries.len(), raw_entries.len());
+    let mut files = 0;
+    for entry in &entries {
+        assert_eq!(entry.name().map(str::as_bytes), Some(entry.name_bytes()));
+        if entry.kind != EntryKind::Regular {
+            continue;
+        }
+        let by_text = zfs.read(&ds, &[entry.name().unwrap()]).unwrap();
+        let by_bytes = zfs.read_raw(&ds, &[entry.name_bytes()]).unwrap();
+        assert_eq!(by_text, by_bytes);
+        let stat = zfs.stat_raw(&ds, &[entry.name_bytes()]).unwrap();
+        assert_eq!(stat.size, by_bytes.len() as u64);
+        files += 1;
+    }
+    assert!(files > 0);
 }

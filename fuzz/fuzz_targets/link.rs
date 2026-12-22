@@ -38,19 +38,19 @@ fuzz_target!(|data: &[u8]| {
                 return;
             }
             budget -= 1;
-            let name = entry.name.as_str();
+            let name = entry.name_bytes();
             match entry.kind {
                 EntryKind::Directory => {
-                    let Ok(inner) = zfs.read_dir(&ds, &[name]) else {
+                    let Ok(inner) = zfs.read_dir_raw(&ds, &[name]) else {
                         continue;
                     };
                     for child in inner.iter().take(64) {
                         if child.kind == EntryKind::Symlink {
-                            check(zfs.read_link(&ds, &[name, child.name.as_str()]));
+                            check(zfs.read_link_raw(&ds, &[name, child.name_bytes()]));
                         }
                     }
                 }
-                _ => check(zfs.read_link(&ds, &[name])),
+                _ => check(zfs.read_link_raw(&ds, &[name])),
             }
         }
     }

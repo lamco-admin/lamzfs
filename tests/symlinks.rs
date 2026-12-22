@@ -96,7 +96,7 @@ fn every_fixture_link_reads_back_its_target() {
             .unwrap_or_else(|e| panic!("{name}: list: {e:?}"))
             .into_iter()
             .filter(|e| e.kind == EntryKind::Symlink)
-            .map(|e| e.name)
+            .map(|e| e.name().unwrap().to_owned())
             .collect();
         assert_eq!(links, ["vmlinuz"], "{name}: the symlinks in the root");
         let target = zfs

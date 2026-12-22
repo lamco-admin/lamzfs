@@ -148,7 +148,7 @@ fn check(fx: &Value) {
             .read_dir(&ds, &dir)
             .unwrap()
             .into_iter()
-            .map(|e| e.name)
+            .map(|e| e.name().unwrap().to_owned())
             .collect();
         got.sort();
         let mut want: Vec<String> = listing["names"]

@@ -129,20 +129,39 @@ pub enum EntryKind {
     Other,
 }
 
-/// A directory entry: a decoded name, its kind, and its object number within the
+/// A directory entry: its name, its kind, and its object number within the
 /// selected dataset.
+///
+/// A name is the bytes ZFS stored. ZFS only requires UTF-8 when the dataset sets
+/// `utf8only`, and the default doesn't, so a name can be any bytes but NUL and
+/// `/`. [`name`](Self::name) gives the text when there is some, and
+/// [`name_bytes`](Self::name_bytes) always gives the bytes, which the `_raw`
+/// methods of [`Zfs`] take back as a path component.
 ///
 /// Only this crate builds one, and a later release can add a field, so match it
 /// with `..`.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct DirEntry {
-    /// The entry's name, exactly as stored.
-    pub name: String,
+    name: Vec<u8>,
     /// What the entry is, from the file type in the directory's value.
     pub kind: EntryKind,
     /// The ZFS object number of the entry within its dataset.
     pub object_id: u64,
+}
+
+impl DirEntry {
+    /// The entry's name as text, or `None` when the stored bytes aren't valid
+    /// UTF-8. Nothing is replaced or dropped, so two different names never look
+    /// alike.
+    pub fn name(&self) -> Option<&str> {
+        core::str::from_utf8(&self.name).ok()
+    }
+
+    /// The entry's name exactly as stored.
+    pub fn name_bytes(&self) -> &[u8] {
+        &self.name
+    }
 }
 
 /// ZPL packs the file type in the high bits of a directory-entry value and the
@@ -296,6 +315,18 @@ impl<R: BlockRead> Zfs<R> {
         dataset_path: &[&str],
         dir_path: &[&str],
     ) -> core::result::Result<Vec<DirEntry>, Error> {
+        self.read_dir_raw(dataset_path, &as_bytes(dir_path))
+    }
+
+    /// [`read_dir`](Self::read_dir) with `dir_path` as byte components, such as
+    /// [`DirEntry::name_bytes`] returns. Dataset names are always text, so
+    /// `dataset_path` stays `&str`. The `_raw` methods below do the same for
+    /// their file or link path.
+    pub fn read_dir_raw(
+        &mut self,
+        dataset_path: &[&str],
+        dir_path: &[&[u8]],
+    ) -> core::result::Result<Vec<DirEntry>, Error> {
         let order = self.pool.order;
         let ds = self.open_dataset(dataset_path)?;
         let dir_obj = if dir_path.is_empty() {
@@ -331,6 +362,15 @@ impl<R: BlockRead> Zfs<R> {
         &mut self,
         dataset_path: &[&str],
         path: &[&str],
+    ) -> core::result::Result<Stat, Error> {
+        self.stat_raw(dataset_path, &as_bytes(path))
+    }
+
+    /// [`stat`](Self::stat) with `path` as byte components.
+    pub fn stat_raw(
+        &mut self,
+        dataset_path: &[&str],
+        path: &[&[u8]],
     ) -> core::result::Result<Stat, Error> {
         let order = self.pool.order;
         let ds = self.open_dataset(dataset_path)?;
@@ -387,6 +427,15 @@ impl<R: BlockRead> Zfs<R> {
         dataset_path: &[&str],
         file_path: &[&str],
     ) -> core::result::Result<Vec<u8>, Error> {
+        self.read_raw(dataset_path, &as_bytes(file_path))
+    }
+
+    /// [`read`](Self::read) with `file_path` as byte components.
+    pub fn read_raw(
+        &mut self,
+        dataset_path: &[&str],
+        file_path: &[&[u8]],
+    ) -> core::result::Result<Vec<u8>, Error> {
         let order = self.pool.order;
         let ds = self.open_dataset(dataset_path)?;
         let (dnode, size) = self.regular_file(&ds, file_path)?;
@@ -418,6 +467,17 @@ impl<R: BlockRead> Zfs<R> {
         &mut self,
         dataset_path: &[&str],
         file_path: &[&str],
+        offset: u64,
+        len: usize,
+    ) -> core::result::Result<Vec<u8>, Error> {
+        self.read_at_raw(dataset_path, &as_bytes(file_path), offset, len)
+    }
+
+    /// [`read_at`](Self::read_at) with `file_path` as byte components.
+    pub fn read_at_raw(
+        &mut self,
+        dataset_path: &[&str],
+        file_path: &[&[u8]],
         offset: u64,
         len: usize,
     ) -> core::result::Result<Vec<u8>, Error> {
@@ -457,6 +517,15 @@ impl<R: BlockRead> Zfs<R> {
         &mut self,
         dataset_path: &[&str],
         link_path: &[&str],
+    ) -> core::result::Result<Vec<u8>, Error> {
+        self.read_link_raw(dataset_path, &as_bytes(link_path))
+    }
+
+    /// [`read_link`](Self::read_link) with `link_path` as byte components.
+    pub fn read_link_raw(
+        &mut self,
+        dataset_path: &[&str],
+        link_path: &[&[u8]],
     ) -> core::result::Result<Vec<u8>, Error> {
         let order = self.pool.order;
         let ds = self.open_dataset(dataset_path)?;
@@ -510,7 +579,7 @@ impl<R: BlockRead> Zfs<R> {
     fn regular_file(
         &mut self,
         ds: &dataset::Dataset,
-        file_path: &[&str],
+        file_path: &[&[u8]],
     ) -> core::result::Result<(crate::phys::Dnode, u64), Error> {
         let order = self.pool.order;
         let (obj, value) =
@@ -535,6 +604,10 @@ impl<R: BlockRead> Zfs<R> {
         )?;
         Ok((object.dnode, size))
     }
+}
+
+fn as_bytes<'a>(path: &[&'a str]) -> Vec<&'a [u8]> {
+    path.iter().map(|component| component.as_bytes()).collect()
 }
 
 /// Largest file [`Zfs::read`] will allocate up front. A hostile dnode can

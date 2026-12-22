@@ -46,22 +46,27 @@ fuzz_target!(|data: &[u8]| {
             break;
         }
         budget -= 1;
-        let name = e.name.as_str();
-        let _ = zfs.stat(&[], &[name]);
-        let _ = zfs.exists(&[], &[name]);
+        // The raw methods take the name as stored, valid UTF-8 or not.
+        let name = e.name_bytes();
+        let _ = zfs.stat_raw(&[], &[name]);
+        if let Some(text) = e.name() {
+            let _ = zfs.exists(&[], &[text]);
+        }
         match e.kind {
             // Read the file: full and a window (resolve + size + block read +
             // decompress, plus the read_at offset/clamp arithmetic).
             EntryKind::Regular | EntryKind::Symlink | EntryKind::Other => {
-                let _ = zfs.read(&[], &[name]);
-                let _ = zfs.read_at(&[], &[name], 1, 64);
+                let _ = zfs.read_raw(&[], &[name]);
+                let _ = zfs.read_at_raw(&[], &[name], 1, 64);
             }
             EntryKind::Directory => {
                 // Nested listing within the root dataset (resolve + list_dir).
-                let _ = zfs.read_dir(&[], &[name]);
+                let _ = zfs.read_dir_raw(&[], &[name]);
                 // The name is also a plausible child *dataset* — exercise the
                 // DSL directory walk.
-                let _ = zfs.read_dir(&[name], &[]);
+                if let Some(text) = e.name() {
+                    let _ = zfs.read_dir(&[text], &[]);
+                }
             }
         }
     }
