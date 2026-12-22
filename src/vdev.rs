@@ -662,4 +662,41 @@ mod tests {
             }
         }
     }
+
+    /// A mirror reads from whichever children are present, and when none of
+    /// them holds a block that verifies the error says the checksum failed.
+    #[test]
+    fn a_mirror_with_a_child_missing_reads_from_the_other_and_fails_by_checksum() {
+        let dva = 0x40_0000;
+        let block: Vec<u8> = (0..4096u32).map(|i| (i * 7) as u8).collect();
+        let pointer = regular_pointer(dva, &block);
+        let start = (LABEL_RESERVE + dva) as usize;
+        let member = |bytes: &[u8]| {
+            let mut image = vec![0u8; 16 << 20];
+            image[start..start + bytes.len()].copy_from_slice(bytes);
+            PoolMember {
+                reader: Image(image),
+                device_size_bytes: 16 << 20,
+            }
+        };
+        let topo = |children| Topology {
+            layout: Layout::Mirror(children),
+            checksum_salt: None,
+        };
+        let bp = BlockPointer::Regular(pointer);
+
+        let mut members = vec![member(&block)];
+        assert_eq!(
+            read_block_pointer(&mut members, &topo(vec![0]), &bp),
+            Ok(block.clone())
+        );
+
+        let mut damaged = block.clone();
+        damaged[100] ^= 1;
+        let mut members = vec![member(&damaged)];
+        assert!(matches!(
+            read_block_pointer(&mut members, &topo(vec![0]), &bp),
+            Err(Error::ChecksumMismatch { .. })
+        ));
+    }
 }

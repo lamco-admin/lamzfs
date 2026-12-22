@@ -34,7 +34,9 @@ fn a_downstream_match_needs_a_wildcard_arm() {
         | LabelReason::BadChecksum
         | LabelReason::NoLabels
         | LabelReason::PoolGuidMismatch
-        | LabelReason::NotAZfsMember => "known",
+        | LabelReason::NotAZfsMember
+        | LabelReason::MemberMissing
+        | LabelReason::DuplicateMember => "known",
         _ => "future",
     };
     let location = match Location::Uberblock {

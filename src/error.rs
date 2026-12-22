@@ -100,10 +100,21 @@ pub enum LabelReason {
     BadChecksum,
     /// No readable labels were found on any member.
     NoLabels,
-    /// A member's label `pool_guid` did not match the pool being imported.
+    /// A member's label `pool_guid` did not match the pool being imported. No
+    /// longer produced: A missing device is [`MemberMissing`](Self::MemberMissing)
+    /// and a repeated one is [`DuplicateMember`](Self::DuplicateMember). The
+    /// variant stays so a match on it keeps compiling.
     PoolGuidMismatch,
     /// The device is not a ZFS member.
     NotAZfsMember,
+    /// None of the members handed in is a device the pool's config lists, so
+    /// there is nothing to read. A mirror or RAID-Z1 with some of its devices
+    /// absent still imports from the ones present.
+    MemberMissing,
+    /// Two members carry a label for the same device GUID (a disk cloned with
+    /// `dd`, or one device handed in twice), so which holds the pool's data is
+    /// ambiguous. ZFS itself refuses to import such a set.
+    DuplicateMember,
 }
 
 /// Where in the read walk an [`Error::Inconsistent`] surfaced.
@@ -180,6 +191,8 @@ impl LabelReason {
             LabelReason::NoLabels => "label_none",
             LabelReason::PoolGuidMismatch => "label_pool_guid_mismatch",
             LabelReason::NotAZfsMember => "label_not_a_member",
+            LabelReason::MemberMissing => "label_member_missing",
+            LabelReason::DuplicateMember => "label_duplicate_member",
         }
     }
 }

@@ -214,6 +214,11 @@ fn pool_config<R: BlockRead>(members: &mut [PoolMember<R>], sha: &mut Sha256) ->
 
 /// Build the topology from the config `vdev_tree`: a single leaf, a mirror or a
 /// single-parity raidz. Everything else is refused.
+///
+/// A mirror or RAID-Z1 child with no member behind it is a degraded pool, not an
+/// error: The reads verify each block's checksum, so they use whatever is
+/// present. Only a mirror with no child present, or a device GUID that two
+/// members claim, stops the import.
 fn build_topology<R: BlockRead>(
     vtree: &NvList<'_>,
     members: &mut [PoolMember<R>],
@@ -221,12 +226,19 @@ fn build_topology<R: BlockRead>(
 ) -> Result<Layout> {
     let vtype = nv_str(vtree, "type")?;
     match vtype {
-        "disk" | "file" => Ok(Layout::Single(0)),
+        "disk" | "file" => {
+            let guid = nv_u64(vtree, "guid")?;
+            let member = find_member_by_guid(members, guid, sha)?
+                .ok_or(Error::BadLabel(LabelReason::MemberMissing))?;
+            Ok(Layout::Single(member))
+        }
         "mirror" => {
-            let children = nv_child_guids(vtree)?;
-            let mut idx = Vec::with_capacity(children.len());
-            for guid in children {
-                idx.push(find_member_by_guid(members, guid, sha)?);
+            let mut idx = Vec::new();
+            for guid in nv_child_guids(vtree)? {
+                idx.extend(find_member_by_guid(members, guid, sha)?);
+            }
+            if idx.is_empty() {
+                return Err(Error::BadLabel(LabelReason::MemberMissing));
             }
             Ok(Layout::Mirror(idx))
         }
@@ -245,7 +257,7 @@ fn build_topology<R: BlockRead>(
             let mut idx = Vec::with_capacity(children.len());
             let mut present = 0usize;
             for guid in children {
-                let m = find_member_by_guid(members, guid, sha).ok();
+                let m = find_member_by_guid(members, guid, sha)?;
                 if m.is_some() {
                     present += 1;
                 }
@@ -285,23 +297,25 @@ fn nv_child_guids(vtree: &NvList<'_>) -> Result<Vec<u64>> {
 }
 
 /// Find the member whose label's top-level `guid` equals `guid`, whichever of
-/// its four labels is readable.
+/// its four labels is readable. `None` when no member carries it (a missing
+/// device); two members that do are an ambiguous set and an error.
 fn find_member_by_guid<R: BlockRead>(
     members: &mut [PoolMember<R>],
     guid: u64,
     sha: &mut Sha256,
-) -> Result<usize> {
+) -> Result<Option<usize>> {
+    let mut found = None;
     for (i, member) in members.iter_mut().enumerate() {
         let (labels, _) = read_config_labels(member, sha);
         let matches = labels.iter().any(|payload| {
             NvList::from_bytes(payload)
                 .is_ok_and(|config| nv_u64(&config, "guid").is_ok_and(|g| g == guid))
         });
-        if matches {
-            return Ok(i);
+        if matches && found.replace(i).is_some() {
+            return Err(Error::BadLabel(LabelReason::DuplicateMember));
         }
     }
-    Err(Error::BadLabel(LabelReason::PoolGuidMismatch))
+    Ok(found)
 }
 
 /// Select the active uberblock: the highest valid `(txg, timestamp)` with a
@@ -667,6 +681,94 @@ mod tests {
                 wipe_label(&mut member, label);
             }
             assert!(matches!(import_name(vec![member]), Err(Error::BadLabel(_))));
+        }
+
+        fn wipe_every_label(member: &mut PoolMember<Image>) {
+            for label in 0..4 {
+                wipe_label(member, label);
+            }
+        }
+
+        fn imported_members(members: Vec<PoolMember<Image>>) -> Result<Vec<usize>> {
+            let mut members = members;
+            import(&mut members).map(|pool| pool.topology.members())
+        }
+
+        #[test]
+        fn a_mirror_imports_from_the_member_that_is_present() {
+            let present = |name| imported_members(vec![fixture_member(name)]);
+            assert_eq!(present("mirror_lz4.0.img.zst"), Ok(vec![0]));
+            assert_eq!(present("mirror_lz4.1.img.zst"), Ok(vec![0]));
+        }
+
+        #[test]
+        fn a_mirror_member_with_no_readable_label_is_treated_as_missing() {
+            let mut dead = fixture_member("mirror_lz4.0.img.zst");
+            wipe_every_label(&mut dead);
+            let alive = fixture_member("mirror_lz4.1.img.zst");
+            assert_eq!(imported_members(vec![dead, alive]), Ok(vec![1]));
+        }
+
+        #[test]
+        fn a_mirror_with_no_listed_device_present_says_so() {
+            let mut stranger = fixture_member("mirror_lz4.0.img.zst");
+            for label in 0..4 {
+                edit_label(&mut stranger, label, |p| set_u64(p, "guid", 7));
+            }
+            assert_eq!(
+                imported_members(vec![stranger]),
+                Err(Error::BadLabel(LabelReason::MemberMissing))
+            );
+        }
+
+        #[test]
+        fn a_single_disk_pool_needs_its_own_device() {
+            let mut stranger = fixture_member("single_lz4.0.img.zst");
+            for label in 0..4 {
+                edit_label(&mut stranger, label, |p| set_u64(p, "guid", 7));
+            }
+            assert_eq!(
+                imported_members(vec![stranger]),
+                Err(Error::BadLabel(LabelReason::MemberMissing))
+            );
+        }
+
+        #[test]
+        fn a_cloned_mirror_member_makes_the_set_ambiguous() {
+            let members = vec![
+                fixture_member("mirror_lz4.0.img.zst"),
+                fixture_member("mirror_lz4.0.img.zst"),
+                fixture_member("mirror_lz4.1.img.zst"),
+            ];
+            assert_eq!(
+                imported_members(members),
+                Err(Error::BadLabel(LabelReason::DuplicateMember))
+            );
+        }
+
+        #[test]
+        fn a_cloned_single_disk_makes_the_set_ambiguous() {
+            let members = vec![
+                fixture_member("single_lz4.0.img.zst"),
+                fixture_member("single_lz4.0.img.zst"),
+            ];
+            assert_eq!(
+                imported_members(members),
+                Err(Error::BadLabel(LabelReason::DuplicateMember))
+            );
+        }
+
+        #[test]
+        fn a_cloned_raidz_column_makes_the_set_ambiguous() {
+            let members = vec![
+                fixture_member("raidz1_lz4.0.img.zst"),
+                fixture_member("raidz1_lz4.0.img.zst"),
+                fixture_member("raidz1_lz4.1.img.zst"),
+            ];
+            assert_eq!(
+                imported_members(members),
+                Err(Error::BadLabel(LabelReason::DuplicateMember))
+            );
         }
 
         #[test]

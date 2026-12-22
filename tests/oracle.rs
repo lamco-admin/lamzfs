@@ -293,3 +293,39 @@ fn raidz1_degraded_reconstructs() {
         );
     }
 }
+
+/// Every file of `name` read through only the members at `keep`, byte-exact.
+fn assert_files_read_with_members(name: &str, keep: &[usize]) {
+    let fx = fixture(name);
+    let members: Vec<PoolMember<Mem>> = keep
+        .iter()
+        .map(|&i| {
+            let img = decompress(fx["members"][i].as_str().unwrap());
+            let device_size_bytes = img.len() as u64;
+            PoolMember::new(Mem(img), device_size_bytes)
+        })
+        .collect();
+    let mut zfs = Zfs::import(members).unwrap_or_else(|e| panic!("import {name} {keep:?}: {e:?}"));
+    assert_eq!(zfs.member_count(), keep.len());
+    let owned = dataset_path(&fx);
+    let ds: Vec<&str> = owned.iter().map(String::as_str).collect();
+    for f in fx["files"].as_array().unwrap() {
+        let path = f["path"].as_str().unwrap();
+        let comps: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+        let data = zfs
+            .read(&ds, &comps)
+            .unwrap_or_else(|e| panic!("read {path} with {keep:?}: {e:?}"));
+        assert_eq!(
+            sha256_hex(&data),
+            f["sha256"].as_str().unwrap(),
+            "{path} with {keep:?}"
+        );
+    }
+}
+
+/// A two-disk mirror with either disk dead still reads every file.
+#[test]
+fn a_mirror_with_one_member_missing_reads_byte_exact() {
+    assert_files_read_with_members("mirror_lz4", &[0]);
+    assert_files_read_with_members("mirror_lz4", &[1]);
+}
