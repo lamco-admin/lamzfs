@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Typed error surface with stable `&'static str` tokens (SPEC-LAMZFS §2.3/§7).
+//! Typed error surface with stable `&'static str` tokens.
 //!
 //! Every error carries a stable vocabulary token (see [`Error::token`]) so a
 //! bootloader trust log can record *why* a read failed without string formatting
@@ -72,7 +72,7 @@ pub enum Error {
     NotASymlink,
     /// A metadata-reported size exceeded the read cap
     /// ([`MAX_FILE_BYTES`](crate::MAX_FILE_BYTES)) or did not fit `usize` — the
-    /// denial-of-boot guard (SPEC-LAMZFS §2.5).
+    /// denial-of-boot guard.
     FileTooLarge {
         /// The declared size.
         size: u64,

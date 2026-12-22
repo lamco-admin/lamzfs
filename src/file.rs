@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The dnode block-pointer tree read (SPEC-LAMZFS §1.1, recordsize-agnostic):
+//! The dnode block-pointer tree read (any record size):
 //! resolve a logical byte range of any object (a file, a ZAP, the dnode array,
 //! …) by walking the dnode's `levels` of indirection to each data block and
 //! reading it through [`read_block_pointer`]. Holes read as zeros.
@@ -37,7 +37,7 @@ const BLKPTR_SIZE: usize = 128;
 /// (`DN_MAX_LEVELS`); a larger value is corrupt or hostile. Capping it both
 /// bounds the descent loop and keeps the shift exponents below 64 (a `u64`
 /// shift `>= 64` panics in debug, wraps in release — neither is acceptable on
-/// attacker-controlled metadata). SPEC-LAMZFS §2.5.
+/// attacker-controlled metadata).
 const DN_MAX_LEVELS: u8 = 16;
 
 /// A block pointer with no DVA at all is a hole. A pool with `hole_birth` marks

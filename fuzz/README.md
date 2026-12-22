@@ -1,7 +1,7 @@
 # lamzfs fuzz targets
 
 Coverage-guided fuzzing of the read path with [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz)
-(libFuzzer). Every target asserts the denial-of-boot contract (SPEC-LAMZFS §2.5):
+(libFuzzer). Every target asserts the denial-of-boot contract:
 arbitrary or hostile bytes must produce a typed error, never a panic, an
 out-of-bounds read, an unbounded allocation, or an unbounded loop.
 

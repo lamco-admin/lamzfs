@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Vdev topology + DVA routing, and the one primitive that reads, verifies, and
-//! decompresses a single block pointer (SPEC-LAMZFS §3.2).
+//! decompresses a single block pointer.
 //!
 //! A block pointer's Data Virtual Address `(vdev, offset, asize)` names a logical
 //! location in the pool; this module maps it to physical reads on the member

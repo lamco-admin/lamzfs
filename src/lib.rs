@@ -1,15 +1,15 @@
-//! `lamzfs` — a `no_std` + `alloc` **read-only** ZFS pool reader for UEFI
+//! `lamzfs`: A `no_std` + `alloc` **read-only** ZFS pool reader for UEFI
 //! bootloaders.
 //!
 //! `lamzfs` reads kernels, initrds, and boot configuration directly from a ZFS
 //! pool (the unencrypted `bpool` of an Ubuntu/Debian Root-on-ZFS install) without
 //! the OpenZFS kernel module, without `std`, and without a GPL UEFI filesystem
-//! driver. Scope is deliberately narrow (SPEC-LAMZFS §1): import a single /
+//! driver. Scope is deliberately narrow: import a single /
 //! mirror / raidz1 pool, walk to one dataset, read its files; reject everything
 //! else with a typed error.
 //!
-//! **In development.** The on-disk **decoders** are vendored from `rzfs`
-//! (`github.com/cybojanek/rzfs`, dual `GPL-2.0 OR MIT`; **MIT elected** — see
+//! The on-disk **decoders** are vendored from `rzfs`
+//! (`github.com/cybojanek/rzfs`, dual `GPL-2.0 OR MIT`; **MIT elected**, see
 //! `NOTICE`); the **orchestration** (pool import, vdev routing, dataset walk,
 //! path resolve, file read with decompression) is new `lamzfs` code.
 //!
@@ -25,7 +25,7 @@
 extern crate alloc;
 
 // ---------------------------------------------------------------------------
-// Vendored rzfs decoders (MIT-elected; see NOTICE + docs/PORTING-NOTES.md).
+// Vendored rzfs decoders (MIT-elected; see NOTICE).
 //
 // These are ported near-verbatim from rzfs `lib/` and are intentionally exempt
 // from lamzfs's strict lint set: they predate the lamboot pedantic/doc/comment
@@ -207,7 +207,7 @@ impl<R: BlockRead> Zfs<R> {
     /// # Limits
     ///
     /// The list is bounded by [`MAX_DATASETS`] and [`MAX_DATASET_DEPTH`], so a
-    /// crafted DSL tree cannot drive unbounded work (SPEC-LAMZFS §2.5). A pool
+    /// crafted DSL tree cannot drive unbounded work. A pool
     /// with more datasets than the limit loses the deepest ones; within the
     /// last level that fits, which datasets are kept follows the sibling order
     /// above and is unspecified. A subtree whose enumeration errors is skipped
@@ -472,7 +472,7 @@ impl<R: BlockRead> Zfs<R> {
 /// Largest file [`Zfs::read`] will allocate up front. A hostile dnode can
 /// declare a multi-GiB logical size while occupying almost no real blocks (a
 /// holey file); this cap refuses the allocation rather than letting it abort the
-/// boot (mirrors lamboot's `MAX_BOOT_FILE_BYTES`). (SPEC-LAMZFS §2.5.)
+/// boot.
 pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Longest symlink target [`Zfs::read_link`] returns: `PATH_MAX`. OpenZFS
@@ -481,7 +481,7 @@ pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_SYMLINK_BYTES: usize = 4096;
 
 /// Upper bound on datasets returned by [`Zfs::datasets`] — a crafted DSL tree
-/// cannot drive an unbounded enumeration (SPEC-LAMZFS §2.5). A host with many
+/// cannot drive an unbounded enumeration. A host with many
 /// virtual machine disks has thousands (one zvol each), so the bound sits well
 /// above that.
 pub const MAX_DATASETS: usize = 8192;

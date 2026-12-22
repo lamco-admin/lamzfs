@@ -449,8 +449,7 @@ impl BlockPointerEmbedded {
         ////////////////////////////////
         // Decode sizes. Already in bytes. NOTE (lamzfs fix): ZFS BPE lsize/psize
         // are stored biased by -1 (BPE_GET_LSIZE/PSIZE add 1); upstream rzfs
-        // omitted the +1, which made embedded blocks one byte short. See
-        // lamzfs-dev PORTING-NOTES.
+        // omitted the +1, which made embedded blocks one byte short.
         let logical_size = ((flags & BlockPointerEmbedded::LOGICAL_SIZE_MASK) as u32) + 1;
         let logical_size = match usize::try_from(logical_size) {
             Ok(v) => v,

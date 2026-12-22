@@ -55,14 +55,14 @@ serde_json = "1"
 # The vendored rzfs decoders carry hundreds of doc examples written against the
 # upstream `rzfs::` crate path; they are not lamzfs's public API and do not
 # compile here. lamzfs is validated by unit tests, the zpool-oracle fixtures, and
-# fuzzing (SPEC-LAMZFS §6), not by doctests.
+# fuzzing, not by doctests.
 doctest = false
 
 [features]
 default = ["lz4", "zstd", "gzip", "lzjb", "mirror", "sha512", "blake3"]
 std = []
 
-# Per-codec gates (SPEC-LAMZFS §10). `off` and `zle` are always compiled.
+# Per-codec gates. `off` and `zle` are always compiled.
 lz4 = ["dep:lz4_flex"]
 zstd = ["dep:ruzstd"]
 gzip = ["dep:miniz_oxide"]
@@ -77,7 +77,7 @@ blake3 = ["dep:blake3"]
 # names like `sha256-avx2` / `fletcher4-avx512f`. lamzfs deliberately does NOT
 # declare them: every accelerator path requires `unsafe`, which the crate forbids
 # (`#![forbid(unsafe_code)]`), so only the scalar Fletcher-2/4 + SHA-256 path is
-# ever compiled (SPEC-LAMZFS §5.1). Declaring them would make `--all-features`
+# ever compiled. Declaring them would make `--all-features`
 # (used by CI *and* docs.rs) try to build the `unsafe` paths and fail the gate.
 # The now-unknown `cfg(feature = ...)` gates are permanently-false; the
 # unexpected_cfgs lint is silenced in the `vendored!` wrapper (src/lib.rs).

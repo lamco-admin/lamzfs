@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Block-pointer checksum verification (SPEC-LAMZFS §1.1 "Checksums").
+//! Block-pointer checksum verification.
 //!
 //! A regular block pointer stores the checksum of its *physical* (on-disk,
 //! possibly compressed) bytes in `bp.cksum`. After reading those bytes,

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! DSL traversal to a target dataset and its ZPL filesystem root (SPEC-LAMZFS
-//! §3/§8.5): MOS object directory → root DSL directory → child directories by
+//! DSL traversal to a target dataset and its ZPL filesystem root: MOS object
+//! directory → root DSL directory → child directories by
 //! name → the dataset's object set → the ZPL master node and root directory.
 
 use alloc::{string::String, vec::Vec};

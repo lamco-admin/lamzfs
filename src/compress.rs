@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Per-block decompression dispatch (SPEC-LAMZFS §1.3).
+//! Per-block decompression dispatch.
 //!
 //! A ZFS block pointer selects a decompressor by its `comp` field. This module
 //! maps that to an implementation and decompresses one block's *physical* bytes
@@ -41,7 +41,7 @@ pub(crate) fn decompress(comp: CompressionType, src: &[u8], lsize: usize) -> Res
             })?;
             Ok(region.to_vec())
         }
-        // Zero-Length Encoding: alternating literal/zero runs (SPEC-LAMZFS §1.3).
+        // Zero-Length Encoding: alternating literal/zero runs.
         CompressionType::Zle => zle_decode(src, lsize),
         CompressionType::Lzjb => lzjb_decode(src, lsize),
         CompressionType::Lz4 => lz4_decode(src, lsize),

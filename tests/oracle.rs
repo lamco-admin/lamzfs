@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Oracle tests: import the committed real-OpenZFS fixtures and check the reader
-//! reproduces what the kernel wrote (SPEC-LAMZFS §6.2). The fixtures and their
+//! reproduces what the kernel wrote. The fixtures and their
 //! `MANIFEST.json` are produced by `tests/fixtures/regen.sh`.
 
 use std::io::Read as _;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Pool import (SPEC-LAMZFS §3): read a member's vdev label, decode the config
+//! Pool import: read a member's vdev label, decode the config
 //! nvlist, build the topology, and select the active uberblock (whose block
 //! pointer roots the Meta Object Set).
 
@@ -212,9 +212,8 @@ fn pool_config<R: BlockRead>(members: &mut [PoolMember<R>], sha: &mut Sha256) ->
     }
 }
 
-/// Build the topology from the config `vdev_tree`. v0.1: single leaf or mirror;
-/// raidz is rejected until the raidz1 increment lands; everything else is out of
-/// scope (SPEC-LAMZFS §1.2).
+/// Build the topology from the config `vdev_tree`: a single leaf, a mirror or a
+/// single-parity raidz. Everything else is refused.
 fn build_topology<R: BlockRead>(
     vtree: &NvList<'_>,
     members: &mut [PoolMember<R>],
