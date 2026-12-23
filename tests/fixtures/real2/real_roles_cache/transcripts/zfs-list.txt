@@ -1,0 +1,4 @@
+NAME                        TYPE         USED  MOUNTPOINT
+real_roles_cache            filesystem  7.74M  none
+real_roles_cache/ROOT       filesystem  7.26M  none
+real_roles_cache/ROOT/boot  filesystem  7.16M  /var/tmp/lamzfs-work2/real_roles_cache/mnt/boot

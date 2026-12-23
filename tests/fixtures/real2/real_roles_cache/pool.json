@@ -1,0 +1,17 @@
+{
+ "name": "real_roles_cache",
+ "pool": "real_roles_cache",
+ "guid": "7461972600476756316",
+ "topology": "cache",
+ "members": [
+  "real_roles_cache.0.img.zst",
+  "real_roles_cache.1.img.zst"
+ ],
+ "facts": {
+  "topology": "single+cache",
+  "roles": {
+   "0": "data",
+   "1": "cache"
+  }
+ }
+}

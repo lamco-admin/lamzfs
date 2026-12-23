@@ -1,0 +1,11 @@
+real_names	filesystem
+real_names/ci_nfd	filesystem
+real_names/ci_none	filesystem
+real_names/cm_none	filesystem
+real_names/cs_none	filesystem
+real_names/nfc	filesystem
+real_names/nfd	filesystem
+real_names/nfkc	filesystem
+real_names/nfkd	filesystem
+real_names/u8off	filesystem
+real_names/u8on	filesystem

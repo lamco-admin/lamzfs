@@ -86,3 +86,20 @@ See `make-real-pools.patch`. In order:
 12. The final loop runs the builders named in `BUILD` (default all seven).
 
 Not covered: a pool mid-`zpool replace` or with a spare in use (as the original script says).
+
+## Second batch (OpenZFS 2.3.9, 49 pools)
+
+A second VM batch built 49 pools for the feature audit (`~/lamco-admin/projects/lamboot/fs-crate-review/08-lamzfs-feature-audit-2026-12-22.md`, section 7). They are too large to commit. `tests/real_pools2.rs` opens every pool with every member image, walks the whole tree, and compares sizes and SHA-256 (read through `read_at`), symlink targets and byte-exact names with the kernel's `contents.tsv`; each redundant pool is also opened with a member left out and in reverse member order. Run it with:
+
+```
+LAMZFS_POOLS2=<batch>/out cargo test --release --test real_pools2 the_second_batch -- --nocapture
+```
+
+`LAMZFS_POOLS2_RAW` (default `<batch>/raw`), `LAMZFS_POOLS2_KEEP=1` and `LAMZFS_POOLS2_ONLY=name,name` tune the run. The pools lamzfs refuses by design (RAID-Z2 and Z3, stripes, log and special vdevs, dRAID, a removed vdev) must be refused with the typed token listed in `expected()`; a gang block is refused for its one file.
+
+Some of the pools are committed under `tests/fixtures/real2/` (`extract.sh` copies them from a batch directory) and run in every `cargo test`:
+
+| Pool | Members | What it holds |
+|---|---|---|
+| `real_names` | 1 | Two of its ten datasets have rows: `cs_none` (case variants, NFC and NFD names, invalid UTF-8 names in a micro and a fat ZAP) and `nfd`. One file in 25 is read, every name is compared with the listing |
+| `real_roles_cache` | 2 | A data device and an L2ARC device with no label; imports in either member order |

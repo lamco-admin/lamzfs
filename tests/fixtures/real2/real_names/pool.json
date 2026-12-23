@@ -1,0 +1,26 @@
+{
+ "name": "real_names",
+ "pool": "real_names",
+ "guid": "7432408017461614796",
+ "topology": "single",
+ "members": [
+  "real_names.0.img.zst"
+ ],
+ "facts": {
+  "topology": "single",
+  "datasets": [
+   "cs_none",
+   "ci_none",
+   "cm_none",
+   "nfc",
+   "nfd",
+   "nfkc",
+   "nfkd",
+   "u8on",
+   "u8off",
+   "ci_nfd"
+  ],
+  "note": "ops.tsv has one row per attempted name (dataset, label, name hex, outcome); contents.tsv has path_hex for names that are not UTF-8"
+ },
+ "read_every": 25
+}
