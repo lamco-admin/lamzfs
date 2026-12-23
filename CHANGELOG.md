@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-22
+
 ### Breaking
 
 - `Error`, `LabelReason`, `Location` and `EntryKind` are `#[non_exhaustive]`,
@@ -48,8 +50,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `LabelReason::DuplicateMember` (`label_duplicate_member`), described under
   Changed.
 - Refusal tokens `tinyzap` and `draid_failure_domains` for the two OpenZFS 2.5
-  features that aren't read-only compatible, and `zap_micro_reserved`, described
-  under Changed. Before, the two features were `feat_unknown_read_incompat`.
+  features that aren't read-only compatible, `anyraid` for a pool with an
+  AnyRAID vdev (in OpenZFS development builds), and `zap_micro_reserved`,
+  described under Changed. Before, the three features were
+  `feat_unknown_read_incompat`.
 - A mirror or RAID-Z1 whose child is a `replacing` or `spare` node (a disk being
   replaced, or a hot spare standing in) now reads from the one device of that
   node that provably holds every block, where it counted as a missing member
@@ -71,7 +75,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `replacing` child mid-resilver, a mirror with a spare in use, a finished
   replace, and a RAID-Z1 mid-replace, each with every member and every
   combination of members left out.
-
 - `Zfs::bootfs` returns the pool's `bootfs` dataset as its path under the pool
   root (`[]` is the root dataset), or `None` when the property isn't set. It
   names the dataset by walking up from it, so a host with thousands of virtual
@@ -115,7 +118,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Unsupported("pool_destroyed")` by `Zfs::import` and `peek_pool_id`. Devices
   of a destroyed pool used to import and offer their old kernel. An exported
   pool still imports.
-
 - A pool with `draid_failure_domains` active is refused as
   `UnsupportedFeature("draid_failure_domains")`, where the `draid` feature the
   pool also has active came first and named the refusal. A pool with only plain

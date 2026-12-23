@@ -89,8 +89,9 @@ never a wrong read:
 - **Active read features it doesn't implement**, checked in the label before
   the MOS is read and in the MOS `features_for_read` set after:
   `raidz_expansion`, `device_removal`, `draid`,
-  `dynamic_gang_header`, `redacted_datasets`, `redaction_list_spill`, and the
-  OpenZFS 2.5 features `tinyzap` and `draid_failure_domains`, and any
+  `dynamic_gang_header`, `redacted_datasets`, `redaction_list_spill`, the
+  OpenZFS 2.5 features `tinyzap` and `draid_failure_domains`, `anyraid` (an
+  AnyRAID vdev, in OpenZFS development builds), and any
   feature it doesn't know (`feat_unknown_read_incompat`). A pool with both
   dRAID features active is refused as `draid_failure_domains`. A micro ZAP with its
   reserved header bytes in use (what TinyZAP does) is
@@ -110,6 +111,17 @@ never a wrong read:
   of either offers a keyed mode (Debian packages neither).
 - **Destroyed pools** (`pool_destroyed`), because their devices may have been
   reused since.
+
+Some things aren't done and don't refuse, so a caller should know them:
+
+- Only a dataset's head opens. Snapshots, bookmarks and a clone's origin aren't
+  reachable.
+- A name is matched byte for byte. A dataset with `casesensitivity=insensitive`
+  or a `normalization` setting stores names as written, so a request in another
+  case or Unicode form reads as not found, never as a different file.
+- The intent log is neither replayed nor detected, so a write that hadn't
+  reached a transaction group when power failed isn't seen.
+- ACLs and permissions aren't enforced, and extended attributes aren't exposed.
 
 ### Limits
 
@@ -138,7 +150,7 @@ or in `Cargo.toml`:
 
 ```toml
 [dependencies]
-lamzfs = "0.1"
+lamzfs = "0.2"
 ```
 
 The minimum supported Rust version is 1.87. The crate is `no_std` and needs
@@ -222,6 +234,36 @@ crate. Four fuzz targets live in
 [`fuzz/`](https://github.com/lamco-admin/lamzfs/blob/main/fuzz/README.md), and
 CI runs each of them on every pull request.
 
+A larger batch of 60 pools built with OpenZFS 2.3.9, 2.4.5 and a development
+build covers `ashift` 9 to 14, RAID-Z1 of three to six members and the other
+layouts above, mirrors with members missing or being replaced, record sizes up
+to 16 MiB, pool versions 15 and 28, each checksum and compression algorithm it reads,
+and the refused layouts. The images are too large to commit (three of the pools
+are in `tests/fixtures/real2/` and run with a plain `cargo test`). Point
+`LAMZFS_POOLS2` at a batch's `out/` directory to run the rest:
+
+```sh
+LAMZFS_POOLS2=/path/to/out cargo test --release --test real_pools2 -- --nocapture
+```
+
+Each pool is opened with every combination of members the layout allows, walked
+end to end, and compared with the tree the kernel wrote: every file by size and
+SHA-256, every link target and every name. A pool may read exactly, read except
+for single files that fail with a typed error, or be refused with a named token;
+a wrong byte, a wrong name or a panic fails the run. `LAMZFS_POOLS2_ONLY=a,b`
+limits it to pools whose names contain a fragment.
+
+## Upgrading from 0.1
+
+- Add a wildcard arm where you match on `Error`, `LabelReason`, `Location` or
+  `EntryKind`.
+- Build a `PoolMember` with `PoolMember::new(reader, device_size_bytes)`, not a
+  struct literal. Match `Stat`, `DirEntry` and `PoolId` with `..`.
+- Replace `entry.name` with `entry.name()` (an `Option<&str>`, `None` for a name
+  that isn't UTF-8) or `entry.name_bytes()`. Open such an entry with the `_raw`
+  methods, which take the path as byte components.
+- `Zfs::datasets` now lists breadth-first, and `MAX_DATASETS` is 8,192.
+
 ## Basis
 
 The on-disk **decoders** are vendored from
@@ -246,7 +288,10 @@ to the read path should come with a fixture built by one of the scripts in
 `tests/fixtures/`. The crate sets `doctest = false`, because the vendored decoders'
 examples don't build here, so a plain `cargo test` skips the `compile_fail`
 checks that pin the `#[non_exhaustive]` structs. Run them with
-`cargo test --doc --all-features -- NonExhaustiveStructs`; CI does.
+`cargo test --doc --all-features -- NonExhaustiveStructs`; CI does. A change
+that touches pool layout, member choice or names should also run the real-pool
+harness described under Testing, when you have a batch built with the kernel
+module.
 
 ## License
 
