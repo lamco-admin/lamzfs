@@ -88,13 +88,15 @@ pub(crate) fn import<R: BlockRead>(members: &mut [PoolMember<R>]) -> Result<Impo
         // they're checked before any MOS block is read.
         if nv_has(&config, "features_for_read")? {
             let label_features = nv_nvlist(&config, "features_for_read")?;
+            let mut names = Vec::new();
             for pair in &label_features {
                 let pair = pair.map_err(|_| Error::Inconsistent {
                     token: "nv_decode",
                     where_: Location::Vdev { guid: 0 },
                 })?;
-                check_read_feature(pair.name)?;
+                names.push(pair.name);
             }
+            check_read_features(names)?;
         }
         // With log vdevs beside it, the data vdev's own label holds the tree.
         let data_payload = if has_several_top_level_vdevs(&config)? {
@@ -544,18 +546,33 @@ fn label_offsets(device_size: u64) -> Vec<u64> {
 /// each enabled feature that a reader must understand once it's active in the
 /// `features_for_read` set; features that only matter to writers live in
 /// `features_for_write` and never block a read.
-fn check_read_feature(guid: &str) -> Result<()> {
+fn refused_read_feature(guid: &str) -> Option<&'static str> {
     if READ_FEATURES_UNDERSTOOD.contains(&guid) {
-        return Ok(());
+        return None;
     }
     let short = guid.rsplit(':').next().unwrap_or(guid);
-    Err(Error::UnsupportedFeature(
+    Some(
         REFUSED_FEATURE_TOKENS
             .iter()
             .find(|t| **t == short)
             .copied()
             .unwrap_or("feat_unknown_read_incompat"),
-    ))
+    )
+}
+
+/// The first active read feature this reader refuses, in the order given. A
+/// pool using `draid_failure_domains` has `draid` active too, and the label may
+/// list `draid` first, so when plain `draid` would be the refusal and the more
+/// specific feature is active, that one names it. Any other order stands.
+fn check_read_features<'a>(guids: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    let refused: Vec<&'static str> = guids.into_iter().filter_map(refused_read_feature).collect();
+    match refused.first() {
+        None => Ok(()),
+        Some(&"draid") if refused.contains(&"draid_failure_domains") => {
+            Err(Error::UnsupportedFeature("draid_failure_domains"))
+        }
+        Some(token) => Err(Error::UnsupportedFeature(token)),
+    }
 }
 
 /// Read features this reader handles, or doesn't need to:
@@ -624,12 +641,12 @@ fn check_mos_features<R: BlockRead>(
         return Ok(());
     };
     let features = read_object_dnode(members, topology, mos, obj, order)?;
-    for (guid, refcount) in zap_entries(members, topology, &features, order)? {
-        if refcount != 0 {
-            check_read_feature(&guid)?;
-        }
-    }
-    Ok(())
+    let active: Vec<String> = zap_entries(members, topology, &features, order)?
+        .into_iter()
+        .filter(|(_, refcount)| *refcount != 0)
+        .map(|(guid, _)| guid)
+        .collect();
+    check_read_features(active.iter().map(String::as_str))
 }
 
 /// The pool's checksum salt: 32 bytes ZFS creates with the pool, which key the
@@ -725,16 +742,13 @@ mod tests {
             "org.zfsonlinux:longname",
             "org.openzfs:blake3",
         ] {
-            assert_eq!(check_read_feature(guid), Ok(()), "{guid}");
+            assert_eq!(refused_read_feature(guid), None, "{guid}");
         }
     }
 
     #[test]
     fn refused_read_features_carry_their_own_token() {
-        let token = |guid| match check_read_feature(guid) {
-            Err(Error::UnsupportedFeature(t)) => t,
-            other => panic!("{guid}: {other:?}"),
-        };
+        let token = |guid| refused_read_feature(guid).unwrap();
         assert_eq!(token("org.openzfs:raidz_expansion"), "raidz_expansion");
         assert_eq!(token("com.delphix:device_removal"), "device_removal");
         assert_eq!(token("org.openzfs:draid"), "draid");
@@ -749,6 +763,47 @@ mod tests {
         assert_eq!(token("com.hpe:tinyzap"), "tinyzap");
         assert_eq!(token("com.klarasystems:anyraid"), "anyraid");
         assert_eq!(token("com.example:future"), "feat_unknown_read_incompat");
+    }
+
+    fn refusal_of(features: &[&str]) -> Result<()> {
+        check_read_features(features.iter().copied())
+    }
+
+    #[test]
+    fn plain_draid_keeps_the_draid_token() {
+        let refused = refusal_of(&["org.openzfs:draid"]);
+        assert_eq!(refused, Err(Error::UnsupportedFeature("draid")));
+    }
+
+    #[test]
+    fn draid_failure_domains_names_the_refusal_in_either_order() {
+        let specific = Err(Error::UnsupportedFeature("draid_failure_domains"));
+        let draid = "org.openzfs:draid";
+        let domains = "com.seagate:draid_failure_domains";
+        assert_eq!(refusal_of(&[draid, domains]), specific);
+        assert_eq!(refusal_of(&[domains, draid]), specific);
+        assert_eq!(refusal_of(&[domains]), specific);
+        assert_eq!(refusal_of(&[draid, "com.hpe:tinyzap", domains]), specific);
+    }
+
+    #[test]
+    fn the_order_of_every_other_refusal_is_unchanged() {
+        let draid = "org.openzfs:draid";
+        let domains = "com.seagate:draid_failure_domains";
+        let tinyzap = "com.hpe:tinyzap";
+        let refused = |token| Err(Error::UnsupportedFeature(token));
+        assert_eq!(refusal_of(&[tinyzap, draid, domains]), refused("tinyzap"));
+        assert_eq!(refusal_of(&[draid, tinyzap]), refused("draid"));
+        assert_eq!(
+            refusal_of(&[domains, tinyzap]),
+            refused("draid_failure_domains")
+        );
+        assert_eq!(
+            refusal_of(&["com.example:future", draid, domains]),
+            refused("feat_unknown_read_incompat")
+        );
+        assert_eq!(refusal_of(&["com.delphix:hole_birth"]), Ok(()));
+        assert_eq!(refusal_of(&[]), Ok(()));
     }
 
     #[test]

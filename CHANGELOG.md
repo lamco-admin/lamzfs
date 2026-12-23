@@ -95,6 +95,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of a destroyed pool used to import and offer their old kernel. An exported
   pool still imports.
 
+- A pool with `draid_failure_domains` active is refused as
+  `UnsupportedFeature("draid_failure_domains")`, where the `draid` feature the
+  pool also has active came first and named the refusal. A pool with only plain
+  `draid` is still `draid`, and no other refusal changes its order.
+
 ### Fixed
 
 - A file that OpenZFS 2.4 rewrote with `zfs rewrite -P` (feature

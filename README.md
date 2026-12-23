@@ -83,7 +83,8 @@ never a wrong read:
   `raidz_expansion`, `device_removal`, `draid`,
   `dynamic_gang_header`, `redacted_datasets`, `redaction_list_spill`, and the
   OpenZFS 2.5 features `tinyzap` and `draid_failure_domains`, and any
-  feature it doesn't know (`feat_unknown_read_incompat`). A micro ZAP with its
+  feature it doesn't know (`feat_unknown_read_incompat`). A pool with both
+  dRAID features active is refused as `draid_failure_domains`. A micro ZAP with its
   reserved header bytes in use (what TinyZAP does) is
   `zap_micro_reserved`.
 - **Several top-level vdevs** (`topo_multi_toplevel`): A stripe such as
