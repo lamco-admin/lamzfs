@@ -34,6 +34,15 @@ path and no `BlockWrite`.
   in odd mebibytes of the vdev, where parity and the first data column trade
   places; that mapping is checked against pools OpenZFS 2.3.9 wrote, healthy and
   with each member missing in turn.
+- **A log vdev beside the data vdev:** A pool whose only extra top-level vdev
+  is a log (SLOG) vdev reads from its data vdev, because a log vdev holds the
+  intent log and never committed data. Hand over the log vdev's member as well:
+  Only its own label says it's a log, and a data vdev's label says only how many
+  top-level vdevs there are. The pool reads as of its last committed transaction
+  group. Records that exist only in an unreplayed intent log (a synchronous
+  write just before a power cut or crash) aren't seen, the same as for a pool
+  with no log vdev, and nothing reports them. Special and dedup vdevs, a second
+  data vdev, and any extra vdev that isn't clearly a log still refuse.
 - **Pool import:** The config comes from all four labels of every member, and
   the one with the highest `txg` wins, so a zeroed or overwritten first
   label doesn't fail a sound pool and a mirror member that missed the last
@@ -78,7 +87,9 @@ never a wrong read:
   reserved header bytes in use (what TinyZAP does) is
   `zap_micro_reserved`.
 - **Several top-level vdevs** (`topo_multi_toplevel`): A stripe such as
-  Proxmox's RAID0, or a pool with log or special vdevs.
+  Proxmox's RAID0, RAID10, or a pool with special or dedup vdevs, and a pool
+  with a log vdev whose member isn't supplied or that has any other extra vdev
+  too. A lone log vdev beside the data vdev reads (see above).
 - RAID-Z2/3 and dRAID, gang blocks (`gang_block`), and encrypted datasets
   (`encryption`; an unencrypted `/boot` beside them still reads).
 - Skein and Edon-R checksums, block by block (`csum_skein`, `csum_edonr`).

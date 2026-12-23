@@ -3,7 +3,7 @@
 //! nvlist, build the topology, and select the active uberblock (whose block
 //! pointer roots the Meta Object Set).
 
-use alloc::{string::String, vec, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, vec, vec::Vec};
 
 use crate::{
     block_read::{read_exact, BlockRead, PoolMember},
@@ -84,8 +84,6 @@ pub(crate) fn import<R: BlockRead>(members: &mut [PoolMember<R>]) -> Result<Impo
         let config =
             NvList::from_bytes(&payload).map_err(|_| Error::BadLabel(LabelReason::BadMagic))?;
 
-        let pool_guid = nv_u64(&config, "pool_guid")?;
-        let pool_name = nv_str(&config, "name")?.into();
         // The label lists the active features the MOS itself depends on, so
         // they're checked before any MOS block is read.
         if nv_has(&config, "features_for_read")? {
@@ -98,10 +96,20 @@ pub(crate) fn import<R: BlockRead>(members: &mut [PoolMember<R>]) -> Result<Impo
                 check_read_feature(pair.name)?;
             }
         }
-        // Each top-level vdev routes its own DVAs; this reader has one.
-        if nv_has(&config, "vdev_children")? && nv_u64(&config, "vdev_children")? != 1 {
-            return Err(Error::UnsupportedTopology("topo_multi_toplevel"));
-        }
+        // With log vdevs beside it, the data vdev's own label holds the tree.
+        let data_payload = if has_several_top_level_vdevs(&config)? {
+            Some(data_config_beside_log_vdevs(members, &config, &mut sha)?)
+        } else {
+            None
+        };
+        let config = match &data_payload {
+            Some(data) => {
+                NvList::from_bytes(data).map_err(|_| Error::BadLabel(LabelReason::BadMagic))?
+            }
+            None => config,
+        };
+        let pool_guid = nv_u64(&config, "pool_guid")?;
+        let pool_name = nv_str(&config, "name")?.into();
         let vtree = nv_nvlist(&config, "vdev_tree")?;
         let ashift = u8::try_from(nv_u64(&vtree, "ashift")?).unwrap_or(UBERBLOCK_SHIFT_MIN);
         let topology = Topology {
@@ -210,6 +218,169 @@ fn pool_config<R: BlockRead>(members: &mut [PoolMember<R>], sha: &mut Sha256) ->
         Some((_, payload)) => Ok(payload),
         None => Err(first_error.unwrap_or(Error::BadLabel(LabelReason::NoLabels))),
     }
+}
+
+/// Each top-level vdev routes its own DVAs and this reader follows one, so a
+/// pool with another count needs [`data_config_beside_log_vdevs`] to say whether
+/// the rest only hold the intent log.
+fn has_several_top_level_vdevs(config: &NvList<'_>) -> Result<bool> {
+    Ok(nv_has(config, "vdev_children")? && nv_u64(config, "vdev_children")? != 1)
+}
+
+/// What a label's `vdev_tree` says its top-level vdev is for.
+#[derive(Debug, PartialEq, Eq)]
+enum TopLevelRole {
+    Data,
+    Log,
+    Other,
+}
+
+/// `POOL_STATE_ACTIVE` and `POOL_STATE_EXPORTED`: the states of a label that
+/// belongs to a pool's own vdev. Spare, cache and destroyed labels say neither.
+fn label_state_is_pool_member(config: &NvList<'_>) -> bool {
+    nv_u64(config, "state").is_ok_and(|s| s <= 1)
+}
+
+/// Keys that mark a top-level vdev as something other than plain storage or a
+/// log: an allocation class, a removal in progress or finished, a RAID-Z
+/// expansion.
+const NON_LOG_VDEV_KEYS: [&str; 8] = [
+    "alloc_bias",
+    "removing",
+    "removed",
+    "indirect_object",
+    "indirect_births",
+    "obsolete_sm_object",
+    "raidz_expanding",
+    "raidz_expand_txgs",
+];
+
+/// Classify a label's `vdev_tree`. A label only describes its own top-level
+/// vdev, and in the real pools a special or dedup vdev's tree reads exactly like
+/// a data vdev's (`is_log: 0`, no class key), so the only positive answer is a
+/// log: `is_log: 1`, a plain disk, file or mirror of them, and no key that marks
+/// a removal or a class. Anything unclear is `Other`.
+fn top_level_role(vtree: &NvList<'_>) -> TopLevelRole {
+    role_of_vdev_tree(vtree).unwrap_or(TopLevelRole::Other)
+}
+
+fn role_of_vdev_tree(vtree: &NvList<'_>) -> Result<TopLevelRole> {
+    let Ok(vtype) = nv_str(vtree, "type") else {
+        return Ok(TopLevelRole::Other);
+    };
+    let is_log = if nv_has(vtree, "is_log")? {
+        nv_u64(vtree, "is_log")?
+    } else {
+        0
+    };
+    for key in NON_LOG_VDEV_KEYS {
+        if nv_has(vtree, key)? {
+            return Ok(TopLevelRole::Other);
+        }
+    }
+    match (is_log, vtype) {
+        (0, "disk" | "file" | "mirror" | "raidz" | "draid") => Ok(TopLevelRole::Data),
+        (1, "disk" | "file") => Ok(TopLevelRole::Log),
+        (1, "mirror") => {
+            let Ok(pair) = nv_find(vtree, "children") else {
+                return Ok(TopLevelRole::Other);
+            };
+            let Ok(children) = pair.get_nv_list_array() else {
+                return Ok(TopLevelRole::Other);
+            };
+            if children.is_empty() {
+                return Ok(TopLevelRole::Other);
+            }
+            for child in children.iter() {
+                let Ok(child) = child else {
+                    return Ok(TopLevelRole::Other);
+                };
+                if !matches!(nv_str(&child, "type"), Ok("disk" | "file")) {
+                    return Ok(TopLevelRole::Other);
+                }
+            }
+            Ok(TopLevelRole::Log)
+        }
+        _ => Ok(TopLevelRole::Other),
+    }
+}
+
+/// For a pool with `vdev_children` above one: the config label of its single
+/// data top-level vdev, provided every other top-level vdev is positively a log
+/// vdev. A log vdev holds only the intent log, never committed data, so reading
+/// the data vdev alone sees the pool as of its last transaction group (records
+/// still in an unreplayed log aren't seen, as with any pool).
+///
+/// A data member's label names only its own subtree and the child count, so
+/// each of the other top-level ids needs a verifying label of this pool among
+/// the supplied members, saying it's a log. A missing member, a second data,
+/// special or dedup vdev, a hole, or a conflict between labels of one id is
+/// `topo_multi_toplevel`, as before.
+fn data_config_beside_log_vdevs<R: BlockRead>(
+    members: &mut [PoolMember<R>],
+    best: &NvList<'_>,
+    sha: &mut Sha256,
+) -> Result<Vec<u8>> {
+    const REFUSED: Error = Error::UnsupportedTopology("topo_multi_toplevel");
+    let pool_guid = nv_u64(best, "pool_guid")?;
+    let children = nv_u64(best, "vdev_children")?;
+
+    let mut newest: BTreeMap<u64, (u64, TopLevelRole, Vec<u8>)> = BTreeMap::new();
+    for member in members.iter_mut() {
+        for payload in read_config_labels(member, sha).0 {
+            let Ok(config) = NvList::from_bytes(&payload) else {
+                continue;
+            };
+            if !matches!(nv_u64(&config, "pool_guid"), Ok(g) if g == pool_guid)
+                || !label_state_is_pool_member(&config)
+            {
+                continue;
+            }
+            let Ok(vtree) = nv_nvlist(&config, "vdev_tree") else {
+                continue;
+            };
+            let Ok(id) = nv_u64(&vtree, "id") else {
+                continue;
+            };
+            // The label's own top-level `is_log`, when present, must agree.
+            let mut role = top_level_role(&vtree);
+            if nv_has(&config, "is_log").unwrap_or(true)
+                && !matches!(nv_u64(&config, "is_log"), Ok(l) if (l == 1) == (role == TopLevelRole::Log))
+            {
+                role = TopLevelRole::Other;
+            }
+            if !matches!(nv_u64(&config, "vdev_children"), Ok(n) if n == children) || id >= children
+            {
+                return Err(REFUSED);
+            }
+            let txg = nv_u64(&config, "txg").unwrap_or(0);
+            match newest.get(&id) {
+                Some((seen, seen_role, _)) if *seen == txg && *seen_role != role => {
+                    return Err(REFUSED);
+                }
+                Some((seen, ..)) if *seen >= txg => {}
+                _ => {
+                    newest.insert(id, (txg, role, payload));
+                }
+            }
+        }
+    }
+
+    if newest.len() as u64 != children {
+        return Err(REFUSED);
+    }
+    let mut data = None;
+    for (role, payload) in newest
+        .into_values()
+        .map(|(_, role, payload)| (role, payload))
+    {
+        match role {
+            TopLevelRole::Log => {}
+            TopLevelRole::Data if data.is_none() => data = Some(payload),
+            _ => return Err(REFUSED),
+        }
+    }
+    data.ok_or(REFUSED)
 }
 
 /// Build the topology from the config `vdev_tree`: a single leaf, a mirror or a
@@ -600,6 +771,151 @@ mod tests {
         assert_eq!(label_offsets(3 * LABEL_SIZE), [0, LABEL_SIZE]);
     }
 
+    /// A minimal XDR nvlist writer, to hand-make `vdev_tree` lists.
+    mod xdr {
+        use alloc::{vec, vec::Vec};
+
+        pub(super) fn word(out: &mut Vec<u8>, v: u32) {
+            out.extend(v.to_be_bytes());
+        }
+
+        fn pair(name: &str, data_type: u32, count: u32, value: &[u8]) -> Vec<u8> {
+            let mut body = Vec::new();
+            word(&mut body, name.len() as u32);
+            body.extend(name.as_bytes());
+            body.resize(body.len().next_multiple_of(4), 0);
+            word(&mut body, data_type);
+            word(&mut body, count);
+            body.extend(value);
+            let mut out = Vec::new();
+            word(&mut out, body.len() as u32 + 8);
+            word(&mut out, 64);
+            out.extend(body);
+            out
+        }
+
+        pub(super) fn u64_pair(name: &str, v: u64) -> Vec<u8> {
+            pair(name, 8, 1, &v.to_be_bytes())
+        }
+
+        pub(super) fn str_pair(name: &str, v: &str) -> Vec<u8> {
+            let mut value = Vec::new();
+            word(&mut value, v.len() as u32);
+            value.extend(v.as_bytes());
+            value.resize(value.len().next_multiple_of(4), 0);
+            pair(name, 9, 1, &value)
+        }
+
+        /// The body of a nested list: version, flags, pairs, end marker.
+        pub(super) fn body(pairs: &[Vec<u8>]) -> Vec<u8> {
+            let mut out = vec![0, 0, 0, 0, 0, 0, 0, 1];
+            for p in pairs {
+                out.extend(p);
+            }
+            out.extend([0u8; 8]);
+            out
+        }
+
+        pub(super) fn list_array_pair(name: &str, lists: &[Vec<Vec<u8>>]) -> Vec<u8> {
+            let value: Vec<u8> = lists.iter().flat_map(|l| body(l)).collect();
+            pair(name, 20, lists.len() as u32, &value)
+        }
+
+        pub(super) fn top_level(pairs: &[Vec<u8>]) -> Vec<u8> {
+            let mut out = vec![1, 1, 0, 0];
+            out.extend(body(pairs));
+            out
+        }
+    }
+
+    fn leaf(kind: &str, id: u64) -> Vec<Vec<u8>> {
+        vec![
+            xdr::str_pair("type", kind),
+            xdr::u64_pair("id", id),
+            xdr::u64_pair("guid", 1000 + id),
+        ]
+    }
+
+    fn role_of(pairs: &[Vec<u8>]) -> TopLevelRole {
+        let bytes = xdr::top_level(pairs);
+        top_level_role(&NvList::from_bytes(&bytes).unwrap())
+    }
+
+    fn with(mut pairs: Vec<Vec<u8>>, extra: Vec<u8>) -> Vec<Vec<u8>> {
+        pairs.push(extra);
+        pairs
+    }
+
+    fn logged(kind: &str) -> Vec<Vec<u8>> {
+        with(leaf(kind, 1), xdr::u64_pair("is_log", 1))
+    }
+
+    #[test]
+    fn a_log_disk_or_file_is_a_log_vdev() {
+        assert_eq!(role_of(&logged("file")), TopLevelRole::Log);
+        assert_eq!(role_of(&logged("disk")), TopLevelRole::Log);
+    }
+
+    #[test]
+    fn a_log_vdev_that_is_a_mirror_of_disks_or_files_is_a_log_vdev() {
+        let mirror = with(
+            logged("mirror"),
+            xdr::list_array_pair("children", &[leaf("file", 0), leaf("disk", 1)]),
+        );
+        assert_eq!(role_of(&mirror), TopLevelRole::Log);
+    }
+
+    #[test]
+    fn a_log_mirror_with_no_children_or_a_child_that_is_not_a_plain_device_is_not_clear() {
+        assert_eq!(role_of(&logged("mirror")), TopLevelRole::Other);
+        let empty = with(logged("mirror"), xdr::list_array_pair("children", &[]));
+        assert_eq!(role_of(&empty), TopLevelRole::Other);
+        let nested = with(
+            logged("mirror"),
+            xdr::list_array_pair("children", &[leaf("file", 0), leaf("raidz", 1)]),
+        );
+        assert_eq!(role_of(&nested), TopLevelRole::Other);
+    }
+
+    #[test]
+    fn a_data_vdev_is_not_a_log_vdev() {
+        assert_eq!(role_of(&leaf("file", 0)), TopLevelRole::Data);
+        let marked = with(leaf("disk", 0), xdr::u64_pair("is_log", 0));
+        assert_eq!(role_of(&marked), TopLevelRole::Data);
+    }
+
+    #[test]
+    fn a_special_or_dedup_vdev_reads_like_a_data_vdev_and_is_never_a_log() {
+        // The real labels carry no class key in the nvlist, only `is_log: 0`.
+        let class = with(leaf("mirror", 1), xdr::u64_pair("is_log", 0));
+        assert_eq!(role_of(&class), TopLevelRole::Data);
+        let tagged = with(class, xdr::str_pair("alloc_bias", "special"));
+        assert_eq!(role_of(&tagged), TopLevelRole::Other);
+    }
+
+    #[test]
+    fn a_log_vdev_that_is_removed_indirect_or_marked_is_not_clear() {
+        for key in NON_LOG_VDEV_KEYS {
+            let marked = with(logged("file"), xdr::u64_pair(key, 1));
+            assert_eq!(role_of(&marked), TopLevelRole::Other, "{key}");
+        }
+        for kind in ["hole", "indirect", "missing", "raidz", "draid", "replacing"] {
+            assert_eq!(role_of(&logged(kind)), TopLevelRole::Other, "{kind}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_is_log_value_or_a_missing_type_is_not_clear() {
+        for value in [2, 3, u64::MAX] {
+            let odd = with(leaf("file", 1), xdr::u64_pair("is_log", value));
+            assert_eq!(role_of(&odd), TopLevelRole::Other, "{value}");
+        }
+        let text = with(leaf("file", 1), xdr::str_pair("is_log", "1"));
+        assert_eq!(role_of(&text), TopLevelRole::Other);
+        let untyped = vec![xdr::u64_pair("id", 1), xdr::u64_pair("is_log", 1)];
+        assert_eq!(role_of(&untyped), TopLevelRole::Other);
+    }
+
     /// The label tests damage the committed fixtures, whose metadata is
     /// LZ4-compressed.
     #[cfg(feature = "lz4")]
@@ -660,6 +976,155 @@ mod tests {
         fn import_name(members: Vec<PoolMember<Image>>) -> Result<String> {
             let mut members = members;
             import(&mut members).map(|pool| pool.pool_name)
+        }
+
+        fn u64_hits(payload: &[u8], key: &str) -> Vec<usize> {
+            let mut needle = (key.len() as u32).to_be_bytes().to_vec();
+            needle.extend(key.as_bytes());
+            needle.resize(needle.len().next_multiple_of(4), 0);
+            needle.extend(8u32.to_be_bytes());
+            needle.extend(1u32.to_be_bytes());
+            let hits: Vec<usize> = payload
+                .windows(needle.len())
+                .enumerate()
+                .filter(|(_, w)| *w == needle.as_slice())
+                .map(|(at, _)| at + needle.len())
+                .collect();
+            assert!(!hits.is_empty(), "{key}");
+            hits
+        }
+
+        /// Overwrite every `u64` that follows the name `key`.
+        fn set_u64_everywhere(payload: &mut [u8], key: &str, value: u64) {
+            for at in u64_hits(payload, key) {
+                payload[at..at + 8].copy_from_slice(&value.to_be_bytes());
+            }
+        }
+
+        /// Overwrite the first one: the label's own, ahead of the copy inside
+        /// `vdev_tree`.
+        fn set_first_u64(payload: &mut [u8], key: &str, value: u64) {
+            let at = u64_hits(payload, key)[0];
+            payload[at..at + 8].copy_from_slice(&value.to_be_bytes());
+        }
+
+        /// A single-disk pool the kernel wrote, relabeled as the data vdev of a
+        /// pool with `children` top-level vdevs.
+        fn data_member_of(children: u64) -> (PoolMember<Image>, u64) {
+            let mut data = fixture_member("single_lz4.0.img.zst");
+            let (guid, _) = peek_pool_id(&mut data).unwrap();
+            for label in 0..4 {
+                edit_label(&mut data, label, |p| {
+                    set_u64_everywhere(p, "vdev_children", children);
+                });
+            }
+            (data, guid)
+        }
+
+        /// The log disk of a pool the kernel wrote (`real_roles_log`), joined to
+        /// the data pool above by its pool GUID and given the top-level `id`.
+        fn log_member_of(
+            pool_guid: u64,
+            id: u64,
+            edit: impl Fn(&mut [u8]) + Copy,
+        ) -> PoolMember<Image> {
+            let mut log = fixture_member("real_log_member.0.img.zst");
+            for label in 0..4 {
+                edit_label(&mut log, label, |p| {
+                    set_u64_everywhere(p, "pool_guid", pool_guid);
+                    set_u64_everywhere(p, "id", id);
+                    set_u64_everywhere(p, "vdev_children", 2);
+                    edit(p);
+                });
+            }
+            log
+        }
+
+        fn refused(members: Vec<PoolMember<Image>>) -> bool {
+            matches!(
+                import_name(members),
+                Err(Error::UnsupportedTopology("topo_multi_toplevel"))
+            )
+        }
+
+        #[test]
+        fn a_pool_with_a_log_vdev_beside_its_data_vdev_reads_from_the_data_vdev() {
+            let (data, guid) = data_member_of(2);
+            let log = log_member_of(guid, 1, |_| {});
+            assert_eq!(import_name(vec![data, log]).unwrap(), "lamzt_single_lz4");
+        }
+
+        #[test]
+        fn the_member_order_does_not_change_the_log_vdev_import() {
+            let (data, guid) = data_member_of(2);
+            let log = log_member_of(guid, 1, |_| {});
+            assert_eq!(import_name(vec![log, data]).unwrap(), "lamzt_single_lz4");
+        }
+
+        #[test]
+        fn a_log_vdev_label_alone_cannot_open_the_pool() {
+            let (_, guid) = data_member_of(2);
+            let log = log_member_of(guid, 1, |_| {});
+            assert!(import_name(vec![log]).is_err());
+        }
+
+        #[test]
+        fn a_pool_with_a_log_vdev_whose_member_is_absent_is_refused() {
+            let (data, _) = data_member_of(2);
+            assert!(refused(vec![data]));
+        }
+
+        #[test]
+        fn a_second_vdev_that_is_not_a_log_is_refused() {
+            let (data, guid) = data_member_of(2);
+            let second = log_member_of(guid, 1, |p| {
+                set_u64_everywhere(p, "is_log", 0);
+            });
+            assert!(refused(vec![data, second]));
+        }
+
+        #[test]
+        fn a_label_whose_two_is_log_values_disagree_is_not_a_log() {
+            let (data, guid) = data_member_of(2);
+            let log = log_member_of(guid, 1, |p| set_first_u64(p, "is_log", 0));
+            assert!(refused(vec![data, log]));
+        }
+
+        #[test]
+        fn a_log_vdev_of_another_pool_does_not_count() {
+            let (data, guid) = data_member_of(2);
+            let stranger = log_member_of(guid ^ 1, 1, |_| {});
+            assert!(refused(vec![data, stranger]));
+        }
+
+        #[test]
+        fn an_extra_vdev_that_is_not_present_is_refused_even_beside_a_log_vdev() {
+            let (data, guid) = data_member_of(3);
+            let log = log_member_of(guid, 1, |p| {
+                set_u64_everywhere(p, "vdev_children", 3);
+            });
+            assert!(refused(vec![data, log]));
+        }
+
+        #[test]
+        fn two_log_vdevs_beside_the_data_vdev_read_from_the_data_vdev() {
+            let (data, guid) = data_member_of(3);
+            let first = log_member_of(guid, 1, |p| set_u64_everywhere(p, "vdev_children", 3));
+            let second = log_member_of(guid, 2, |p| {
+                set_u64_everywhere(p, "vdev_children", 3);
+                set_u64_everywhere(p, "guid", 77);
+            });
+            assert_eq!(
+                import_name(vec![first, second, data]).unwrap(),
+                "lamzt_single_lz4"
+            );
+        }
+
+        #[test]
+        fn a_log_vdev_claiming_the_data_vdevs_id_is_refused() {
+            let (data, guid) = data_member_of(2);
+            let log = log_member_of(guid, 0, |_| {});
+            assert!(refused(vec![data, log]));
         }
 
         #[test]

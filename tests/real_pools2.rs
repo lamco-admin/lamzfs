@@ -71,10 +71,12 @@ fn expected(pool: &str) -> Expect {
         "real_raidz2_w4" | "real_raidz2_w6" | "real_raidz3_w5" => {
             Expect::Refused(&["topo_raidz_multiparity"])
         }
-        // Audit V6 to V8: more than one top-level vdev, and log, special and
-        // dedup vdevs, are refused by name (decision 7: defer).
-        "real_top_stripe" | "real_top_raid10" | "real_roles_log" | "real_roles_special"
-        | "real_roles_dedup" | "real_roles_all" => Expect::Refused(&["topo_multi_toplevel"]),
+        // Audit V6 and V7: a stripe, RAID10, and special and dedup vdevs are
+        // refused by name (decision 7: defer). `real_roles_all` has a log vdev
+        // too, but its special vdev still refuses it. A pool whose only extra
+        // top-level vdev is a log vdev (`real_roles_log`) reads: V8, decision 7.
+        "real_top_stripe" | "real_top_raid10" | "real_roles_special" | "real_roles_dedup"
+        | "real_roles_all" => Expect::Refused(&["topo_multi_toplevel"]),
         // Audit F3 and F4: dRAID and a removed top-level vdev are refused by
         // the feature that names them.
         "real_top_draid" => Expect::Refused(&["draid", "topo_draid"]),
