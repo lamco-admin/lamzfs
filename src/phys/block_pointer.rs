@@ -1057,6 +1057,9 @@ impl BlockPointerRegular {
     /// Padding byte size.
     const PADDING_SIZE: usize = 16;
 
+    /// The one padding bit `zfs rewrite -P` sets.
+    const PHYSICAL_REWRITE_PADDING_BIT: u64 = 1 << 63;
+
     /// Mask for logical sectors.
     const LOGICAL_SECTORS_MASK: u64 = (1 << 16) - 1;
 
@@ -1141,8 +1144,26 @@ impl BlockPointerRegular {
             + 1;
 
         ////////////////////////////////
-        // Decode padding.
-        decoder.skip_zeros(BlockPointerRegular::PADDING_SIZE)?;
+        // Decode padding. `zfs rewrite -P` (OpenZFS 2.4, feature
+        // `physical_rewrite`) sets the top bit of the first word on the blocks
+        // it rewrites; the block is otherwise ordinary and its own checksum still
+        // verifies, so that one bit is accepted and nothing else is.
+        let padding_offset = decoder.offset();
+        let padding = decoder.get_bytes_n(BlockPointerRegular::PADDING_SIZE)?;
+        let (first, second) = padding.split_at(8);
+        let first = match order {
+            EndianOrder::Little => u64::from_le_bytes(first.try_into().unwrap_or_default()),
+            EndianOrder::Big => u64::from_be_bytes(first.try_into().unwrap_or_default()),
+        };
+        if (first & !BlockPointerRegular::PHYSICAL_REWRITE_PADDING_BIT) != 0
+            || second.iter().any(|b| *b != 0)
+        {
+            return Err(BinaryDecodeError::NonZero {
+                offset: padding_offset,
+                count: BlockPointerRegular::PADDING_SIZE,
+            }
+            .into());
+        }
 
         ////////////////////////////////
         // Decode TXGs.
@@ -1911,3 +1932,42 @@ impl error::Error for BpObjectHeaderEncodeError {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+#[cfg(test)]
+mod tests {
+    use super::BlockPointer;
+    use crate::phys::LittleEndianDecoder;
+
+    /// The first level-1 entry of a file OpenZFS 2.4.5 rewrote with
+    /// `zfs rewrite -P` (pool `real_zfs24_clone`): An ordinary 128 KiB LZ4
+    /// block whose first padding word has only its top bit set.
+    const PHYSICALLY_REWRITTEN: [u8; 128] = [
+        0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x2a, 0x02, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0xff, 0x00, 0xff, 0x00, 0x02, 0x07, 0x13, 0x80, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x13, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xa3, 0xd7, 0xe0, 0x14, 0x10, 0x40, 0x00, 0x00, 0x8c,
+        0x75, 0x86, 0xc8, 0x47, 0xc0, 0xf8, 0x0f, 0x31, 0x87, 0x2f, 0x59, 0x96, 0x82, 0x4f, 0xcd,
+        0x9c, 0x75, 0x4d, 0x12, 0xd2, 0xf7, 0xc7, 0x9c,
+    ];
+
+    fn decode(bytes: &[u8]) -> bool {
+        BlockPointer::from_decoder(&mut LittleEndianDecoder::from_bytes(bytes)).is_ok()
+    }
+
+    #[test]
+    fn a_pointer_from_a_physical_rewrite_decodes() {
+        assert!(decode(&PHYSICALLY_REWRITTEN));
+    }
+
+    #[test]
+    fn any_other_padding_bit_is_still_refused() {
+        for (at, bit) in [(56, 0x01), (62, 0x01), (63, 0x40), (64, 0x01), (71, 0x80)] {
+            let mut bytes = PHYSICALLY_REWRITTEN;
+            bytes[at] |= bit;
+            assert!(!decode(&bytes), "padding byte {at} bit {bit:#x}");
+        }
+    }
+}

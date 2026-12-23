@@ -1,0 +1,4 @@
+real_zfs24_clone	filesystem
+real_zfs24_clone/ROOT	filesystem
+real_zfs24_clone/ROOT/boot	filesystem
+real_zfs24_clone/ROOT/other	filesystem

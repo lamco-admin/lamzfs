@@ -1,0 +1,15 @@
+{
+ "name": "real_zfs24_clone",
+ "pool": "real_zfs24_clone",
+ "guid": "3009010988680665785",
+ "topology": "single",
+ "members": [
+  "real_zfs24_clone.0.img.zst"
+ ],
+ "facts": {
+  "topology": "single",
+  "openzfs": "2.4.5",
+  "bootfs": "ROOT/boot",
+  "note": "ops.txt has each step; features-before/after.txt show block_cloning and physical_rewrite"
+ }
+}

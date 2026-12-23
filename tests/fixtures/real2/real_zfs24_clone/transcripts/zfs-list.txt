@@ -1,0 +1,5 @@
+NAME                         TYPE         USED  MOUNTPOINT
+real_zfs24_clone             filesystem  31.4M  none
+real_zfs24_clone/ROOT        filesystem  30.9M  none
+real_zfs24_clone/ROOT/boot   filesystem  24.7M  /var/tmp/lamzfs-work2/real_zfs24_clone/mnt/boot
+real_zfs24_clone/ROOT/other  filesystem  6.11M  /var/tmp/lamzfs-work2/real_zfs24_clone/mnt/other

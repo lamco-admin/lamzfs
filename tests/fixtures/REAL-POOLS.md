@@ -103,3 +103,4 @@ Some of the pools are committed under `tests/fixtures/real2/` (`extract.sh` copi
 |---|---|---|
 | `real_names` | 1 | Two of its ten datasets have rows: `cs_none` (case variants, NFC and NFD names, invalid UTF-8 names in a micro and a fat ZAP) and `nfd`. One file in 25 is read, every name is compared with the listing |
 | `real_roles_cache` | 2 | A data device and an L2ARC device with no label; imports in either member order |
+| `real_zfs24_clone` | 1 | OpenZFS 2.4.5 with `block_cloning` and `physical_rewrite` active: reflinked files (same dataset, diverged by a 4 KiB overwrite), `copy_file_range` across datasets, and two files rewritten with `zfs rewrite -P`, whose block pointers set a padding bit |

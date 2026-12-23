@@ -8,7 +8,7 @@
 set -euo pipefail
 src=${1:?batch out/ directory}
 here=$(cd "$(dirname "$0")" && pwd)
-for pool in real_names real_roles_cache; do
+for pool in real_names real_roles_cache real_zfs24_clone; do
   mkdir -p "$here/$pool/images" "$here/$pool/transcripts"
   cp "$src/$pool"/images/*.img.zst "$here/$pool/images/"
   for f in datasets.tsv zfs-list.txt contents.stat.tsv; do

@@ -85,10 +85,6 @@ fn expected(pool: &str) -> Expect {
         }
         // Audit F5: `dynamic_gang_header` (OpenZFS 2.4) is refused by name.
         "real_zfs24_gang" => Expect::Refused(&["dynamic_gang_header"]),
-        // Audit F28, a finding the 2.4.5 pool made: After `zfs rewrite -P` the
-        // block pointers carry a bit in their padding that the decoder refuses
-        // as `indirect_bp_decode`. Typed, per file; the rest of the pool reads.
-        "real_zfs24_clone" => Expect::Partial(&["indirect_bp_decode"]),
         // Audit E3: 8,192 datasets and 16 levels.
         "real_many_deep" => Expect::DatasetCaps,
         _ => Expect::Reads,

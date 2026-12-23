@@ -84,6 +84,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A file that OpenZFS 2.4 rewrote with `zfs rewrite -P` (feature
+  `physical_rewrite`) reads. Its block pointers set the top bit of the first
+  padding word, which the pointer decoder refused as `indirect_bp_decode`, so
+  every block of such a file failed. That one bit is accepted now and any other
+  padding bit is still refused. Found on a real 2.4.5 pool whose rewritten files
+  now read byte for byte.
 - A regular file's size is read through the dataset's system-attribute registry
   and layout, not from the second 8-byte slot of the attribute buffer. The old
   offset is right only while `ZPL_SIZE` is the second attribute, and a file
