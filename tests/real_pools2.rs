@@ -63,29 +63,29 @@ enum Expect {
     DatasetCaps,
 }
 
-/// Pools whose "all members" variant isn't plain `Reads`, with the audit's
-/// reason. A pool not listed here must read exactly.
+/// Pools whose "all members" variant isn't plain `Reads`. A pool not listed
+/// here must read exactly.
 fn expected(pool: &str) -> Expect {
     match pool {
-        // Audit V9: RAID-Z2 and Z3 are refused by name.
+        // RAID-Z2 and Z3 are refused by name.
         "real_raidz2_w4" | "real_raidz2_w6" | "real_raidz3_w5" => {
             Expect::Refused(&["topo_raidz_multiparity"])
         }
-        // Audit V6 and V7: a stripe, RAID10, and special and dedup vdevs are
-        // refused by name (decision 7: defer). `real_roles_all` has a log vdev
-        // too, but its special vdev still refuses it. A pool whose only extra
-        // top-level vdev is a log vdev (`real_roles_log`) reads: V8, decision 7.
+        // A stripe, RAID10, and special and dedup vdevs are refused by name.
+        // `real_roles_all` has a log vdev too, but its special vdev still
+        // refuses it. A pool whose only extra top-level vdev is a log vdev
+        // (`real_roles_log`) reads.
         "real_top_stripe" | "real_top_raid10" | "real_roles_special" | "real_roles_dedup"
         | "real_roles_all" => Expect::Refused(&["topo_multi_toplevel"]),
-        // Audit F3 and F4: dRAID and a removed top-level vdev are refused by
+        // dRAID and a removed top-level vdev are refused by
         // the feature that names them.
         "real_top_draid" => Expect::Refused(&["draid", "topo_draid"]),
         "real_top_removed" => Expect::Refused(&["device_removal"]),
-        // Audit B2: a gang block is refused for that one file, typed.
+        // A gang block is refused for that one file, typed.
         "real_gang_single" | "real_gang_mirror" | "real_gang_raidz1" => {
             Expect::Partial(&["gang_block"])
         }
-        // Audit F5: `dynamic_gang_header` (OpenZFS 2.4) is refused by name.
+        // `dynamic_gang_header` (OpenZFS 2.4) is refused by name.
         "real_zfs24_gang" => Expect::Refused(&["dynamic_gang_header"]),
         // OpenZFS master pools: The feature in the label names the refusal.
         "real_master_tinyzap" => Expect::Refused(&["tinyzap"]),
@@ -97,7 +97,7 @@ fn expected(pool: &str) -> Expect {
         "real_master_draid_fd" | "real_master_draid_fgroup" => {
             Expect::Refused(&["draid_failure_domains"])
         }
-        // Audit E3: 8,192 datasets and 16 levels.
+        // 8,192 datasets and 16 levels.
         "real_many_deep" => Expect::DatasetCaps,
         _ => Expect::Reads,
     }
