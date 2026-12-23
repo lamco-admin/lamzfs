@@ -26,6 +26,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A pool whose only extra top-level vdev is a log vdev now opens and reads from
+  its data vdev, where it was refused as `topo_multi_toplevel`. A log vdev holds
+  only the intent log, never committed data. The log vdev is recognized only by
+  its own label (`is_log: 1` in its `vdev_tree`, a disk, file or mirror of them,
+  no removal or allocation-class key), so its member must be supplied. A data
+  vdev's label names only itself and the child count, and a special or dedup
+  vdev's label looks like a data vdev's, so every other top-level id needs a
+  verifying label of this pool that says it's a log. A missing member, a second
+  data, special or dedup vdev, a hole, or any flag it doesn't know still refuses
+  as `topo_multi_toplevel`. Caveat: such a pool reads its last committed
+  transaction group. Records that exist only in an unreplayed intent log aren't
+  seen, as with any pool, and nothing reports them. Checked against pools
+  OpenZFS 2.3.9 wrote.
 - `Zfs::read_dir_raw`, `stat_raw`, `read_raw`, `read_at_raw` and `read_link_raw`
   take the path as byte components, so a file whose name isn't UTF-8 can be
   opened with the bytes `DirEntry::name_bytes` returned. The `&str` methods are
