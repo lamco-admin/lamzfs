@@ -435,6 +435,8 @@ const REFUSED_FEATURE_TOKENS: &[&str] = &[
     // OpenZFS 2.5 features, both not read-only compatible.
     "tinyzap",
     "draid_failure_domains",
+    // OpenZFS master: AnyRAID vdevs (`anymirror`), tiled over unequal disks.
+    "anyraid",
 ];
 
 /// Check every active feature in the MOS `features_for_read` ZAP (feature guid
@@ -574,6 +576,7 @@ mod tests {
             "draid_failure_domains"
         );
         assert_eq!(token("com.hpe:tinyzap"), "tinyzap");
+        assert_eq!(token("com.klarasystems:anyraid"), "anyraid");
         assert_eq!(token("com.example:future"), "feat_unknown_read_incompat");
     }
 

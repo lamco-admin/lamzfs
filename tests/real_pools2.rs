@@ -85,6 +85,16 @@ fn expected(pool: &str) -> Expect {
         }
         // Audit F5: `dynamic_gang_header` (OpenZFS 2.4) is refused by name.
         "real_zfs24_gang" => Expect::Refused(&["dynamic_gang_header"]),
+        // OpenZFS master pools: The feature in the label names the refusal.
+        "real_master_tinyzap" => Expect::Refused(&["tinyzap"]),
+        "real_master_anymirror1" | "real_master_anymirror2" | "real_master_anymirror_attached" => {
+            Expect::Refused(&["anyraid"])
+        }
+        // Both `draid` and `draid_failure_domains` are active; the first one
+        // the label lists names the refusal.
+        "real_master_draid_fd" | "real_master_draid_fgroup" => {
+            Expect::Refused(&["draid", "draid_failure_domains"])
+        }
         // Audit E3: 8,192 datasets and 16 levels.
         "real_many_deep" => Expect::DatasetCaps,
         _ => Expect::Reads,
