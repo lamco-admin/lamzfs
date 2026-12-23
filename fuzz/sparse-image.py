@@ -6,6 +6,11 @@ Output: one size-class byte, then for each non-zero 4 KiB block its index as
 """
 import sys
 
+# The fuzz run's -max_len. libFuzzer drops a longer input, so a seed past it
+# would only slow every run down. Exit code 3 tells seed-corpus.sh to skip it.
+MAX_INPUT = 8 * 1024 * 1024
+SKIPPED = 3
+
 BLOCK = 4096
 SIZES_MIB = [128, 192, 256, 64]  # index = the class byte; keep in step with src/lib.rs
 
@@ -23,7 +28,13 @@ def main(path):
                 out += index.to_bytes(4, "little") + block.ljust(BLOCK, b"\0")
             index += 1
     size_mib = index * BLOCK // (1 << 20)
+    if len(out) + 1 > MAX_INPUT:
+        print(f"{path}: {len(out) >> 20} MiB of non-zero blocks is over the "
+              f"{MAX_INPUT >> 20} MiB fuzz input limit", file=sys.stderr)
+        sys.exit(SKIPPED)
     if size_mib not in SIZES_MIB:
+        # Not a skip: a fixture of a new size needs a class here and in
+        # src/lib.rs, and failing is how the next person finds out.
         sys.exit(f"{path}: {size_mib} MiB is not one of {SIZES_MIB}")
     sys.stdout.buffer.write(bytes([SIZES_MIB.index(size_mib)]) + out)
 

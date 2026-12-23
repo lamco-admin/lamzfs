@@ -219,7 +219,10 @@ ZFS one.
 Issues and pull requests are welcome at
 [github.com/lamco-admin/lamzfs](https://github.com/lamco-admin/lamzfs). A change
 to the read path should come with a fixture built by one of the scripts in
-`tests/fixtures/`.
+`tests/fixtures/`. The crate sets `doctest = false`, because the vendored decoders'
+examples don't build here, so a plain `cargo test` skips the `compile_fail`
+checks that pin the `#[non_exhaustive]` structs. Run them with
+`cargo test --doc --all-features -- NonExhaustiveStructs`; CI does.
 
 ## License
 

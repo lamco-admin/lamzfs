@@ -53,6 +53,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --all-features
+      # `doctest = false` keeps the vendored decoders' examples out of the run,
+      # so the compile_fail checks that pin the non_exhaustive structs run alone.
+      - run: cargo test --doc --all-features -- NonExhaustiveStructs
 
   doc:
     runs-on: ubuntu-latest
