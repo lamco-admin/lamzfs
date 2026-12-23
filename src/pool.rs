@@ -391,27 +391,43 @@ fn data_config_beside_log_vdevs<R: BlockRead>(
 /// A mirror or RAID-Z1 child with no member behind it is a degraded pool, not an
 /// error: The reads verify each block's checksum, so they use whatever is
 /// present. Only a mirror with no child present, or a device GUID that two
-/// members claim, stops the import.
+/// members claim, stops the import. A child that is a `replacing` or `spare`
+/// node stands for the one device [`child_source`] can prove holds every block.
 fn build_topology<R: BlockRead>(
     vtree: &NvList<'_>,
     members: &mut [PoolMember<R>],
     sha: &mut Sha256,
 ) -> Result<Layout> {
+    layout_from_tree(vtree, &mut |guid| find_member_by_guid(members, guid, sha))
+}
+
+/// [`build_topology`] with the member lookup by device GUID supplied.
+fn layout_from_tree(
+    vtree: &NvList<'_>,
+    member_of: &mut impl FnMut(u64) -> Result<Option<usize>>,
+) -> Result<Layout> {
     let vtype = nv_str(vtree, "type")?;
     match vtype {
         "disk" | "file" => {
             let guid = nv_u64(vtree, "guid")?;
-            let member = find_member_by_guid(members, guid, sha)?
-                .ok_or(Error::BadLabel(LabelReason::MemberMissing))?;
+            let member = member_of(guid)?.ok_or(Error::BadLabel(LabelReason::MemberMissing))?;
             Ok(Layout::Single(member))
         }
         "mirror" => {
             let mut idx = Vec::new();
-            for guid in nv_child_guids(vtree)? {
-                idx.extend(find_member_by_guid(members, guid, sha)?);
+            let mut held_back = Vec::new();
+            for source in child_sources(vtree)? {
+                if let Some(guid) = source.read_from {
+                    idx.extend(member_of(guid)?);
+                }
+                held_back.extend(source.held_back);
             }
             if idx.is_empty() {
-                return Err(Error::BadLabel(LabelReason::MemberMissing));
+                return Err(if any_member_present(&held_back, member_of)? {
+                    Error::UnsupportedTopology(TOPO_REPLACE_INCOMPLETE)
+                } else {
+                    Error::BadLabel(LabelReason::MemberMissing)
+                });
             }
             Ok(Layout::Mirror(idx))
         }
@@ -426,20 +442,33 @@ fn build_topology<R: BlockRead>(
                 return Err(Error::UnsupportedFeature("raidz_expansion"));
             }
             let ashift = u8::try_from(nv_u64(vtree, "ashift")?).unwrap_or(9);
-            let children = nv_child_guids(vtree)?;
-            let mut idx = Vec::with_capacity(children.len());
+            let sources = child_sources(vtree)?;
+            let mut idx = Vec::with_capacity(sources.len());
             let mut present = 0usize;
-            for guid in children {
-                let m = find_member_by_guid(members, guid, sha)?;
+            let mut would_be_present = 0usize;
+            for source in &sources {
+                let m = match source.read_from {
+                    Some(guid) => member_of(guid)?,
+                    None => None,
+                };
                 if m.is_some() {
                     present += 1;
+                    would_be_present += 1;
+                } else if any_member_present(&source.held_back, member_of)? {
+                    would_be_present += 1;
                 }
                 idx.push(m);
             }
             // raidz1 needs all but at most one column present to read (parity
             // reconstructs the missing one).
             if present + 1 < idx.len() {
-                return Err(Error::UnsupportedTopology("topo_raidz_degraded"));
+                return Err(Error::UnsupportedTopology(
+                    if would_be_present + 1 >= idx.len() {
+                        TOPO_REPLACE_INCOMPLETE
+                    } else {
+                        "topo_raidz_degraded"
+                    },
+                ));
             }
             Ok(Layout::RaidZ1 {
                 children: idx,
@@ -451,8 +480,130 @@ fn build_topology<R: BlockRead>(
     }
 }
 
-/// Extract the `guid` of each child of a vdev `children` array.
-fn nv_child_guids(vtree: &NvList<'_>) -> Result<Vec<u64>> {
+/// Refusal for a pool whose only device present in a `replacing` or `spare`
+/// node's place might not hold every block.
+const TOPO_REPLACE_INCOMPLETE: &str = "topo_replace_incomplete";
+
+/// Which device serves a child of a mirror or RAID-Z1 in the vdev tree.
+#[derive(Debug, PartialEq, Eq)]
+struct ChildSource {
+    /// The device whose blocks may be read: the child itself, or for a
+    /// `replacing` or `spare` node the one child proven to hold every block.
+    read_from: Option<u64>,
+    /// Devices of a `replacing` or `spare` node that are never read from
+    /// because they may be partial, kept to tell a refusal for that reason from
+    /// a missing member.
+    held_back: Vec<u64>,
+}
+
+/// The keys of a device entry in the label that say nothing about it missing
+/// data. A device that was offline, faulted, removed or resilvering carries
+/// others (`offline`, `faulted`, `removed`, `DTL`, `resilver_txg`, ...), and a
+/// key not listed here is not assumed harmless.
+const PLAIN_DEVICE_KEYS: [&str; 8] = [
+    "type",
+    "id",
+    "guid",
+    "path",
+    "devid",
+    "phys_path",
+    "whole_disk",
+    "create_txg",
+];
+
+/// Whether `device` is a disk or file entry with no sign of ever having missed a
+/// write: Every key is one of [`PLAIN_DEVICE_KEYS`] or a per-vdev ZAP reference.
+fn is_plain_device(device: &NvList<'_>) -> bool {
+    if !matches!(nv_str(device, "type"), Ok("disk" | "file")) || nv_u64(device, "guid").is_err() {
+        return false;
+    }
+    for pair in device {
+        let Ok(pair) = pair else {
+            return false;
+        };
+        if !PLAIN_DEVICE_KEYS.contains(&pair.name) && !pair.name.ends_with(":vdev_zap_leaf") {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `device` is the one a `replacing` or `spare` node fills: the new
+/// disk of a `replacing` node carries `resilver_txg` from its attach until its
+/// resilver finishes, and the spare of a `spare` node is marked `is_spare`.
+fn is_filling_target(node: &str, device: &NvList<'_>) -> bool {
+    if !matches!(nv_str(device, "type"), Ok("disk" | "file")) {
+        return false;
+    }
+    match node {
+        "replacing" => nv_has(device, "resilver_txg").unwrap_or(false),
+        _ => nv_u64(device, "is_spare").is_ok_and(|v| v == 1),
+    }
+}
+
+/// Resolve one child of a mirror or RAID-Z1 vdev. A plain device is its own
+/// source. A `replacing` or `spare` node has two children and its GUID matches
+/// no member, so it is resolved to a device only when it can be PROVEN to hold
+/// every block, which is the node's first child (the original device) when:
+///
+/// - it is a plain device (see [`is_plain_device`]): a disk or file whose
+///   entry carries no `offline`, `faulted`, `removed`, `DTL`, `resilver_txg` or
+///   other key that says it missed writes, and
+/// - the second child is positively the one being filled (see
+///   [`is_filling_target`]), so the first isn't a new device in the first slot.
+///
+/// The second child (the new disk, or the spare) may be partial while its
+/// resilver runs, and the labels don't prove a resilver finished, so it is
+/// never read from. Anything else about the node (a different child count, a
+/// nested node, an unknown key) leaves it with no source.
+fn child_source(child: &NvList<'_>) -> Result<ChildSource> {
+    let guid = nv_u64(child, "guid")?;
+    let Ok(node @ ("replacing" | "spare")) = nv_str(child, "type") else {
+        return Ok(ChildSource {
+            read_from: Some(guid),
+            held_back: Vec::new(),
+        });
+    };
+    let mut devices = Vec::new();
+    if let Ok(array) = nv_find(child, "children").and_then(|pair| {
+        pair.get_nv_list_array().map_err(|_| Error::Inconsistent {
+            token: "nv_children",
+            where_: Location::Vdev { guid: 0 },
+        })
+    }) {
+        for device in array.iter() {
+            let Ok(device) = device else {
+                devices.clear();
+                break;
+            };
+            devices.push(device);
+        }
+    }
+    let guids: Vec<u64> = devices
+        .iter()
+        .filter_map(|d| nv_u64(d, "guid").ok())
+        .collect();
+    let [original, filled] = devices.as_slice() else {
+        return Ok(ChildSource {
+            read_from: None,
+            held_back: guids,
+        });
+    };
+    if is_plain_device(original) && is_filling_target(node, filled) {
+        let original_guid = nv_u64(original, "guid")?;
+        return Ok(ChildSource {
+            read_from: Some(original_guid),
+            held_back: guids.into_iter().filter(|g| *g != original_guid).collect(),
+        });
+    }
+    Ok(ChildSource {
+        read_from: None,
+        held_back: guids,
+    })
+}
+
+/// [`child_source`] of each child of a vdev `children` array.
+fn child_sources(vtree: &NvList<'_>) -> Result<Vec<ChildSource>> {
     let pair = nv_find(vtree, "children")?;
     let array = pair.get_nv_list_array().map_err(|_| Error::Inconsistent {
         token: "nv_children",
@@ -464,9 +615,22 @@ fn nv_child_guids(vtree: &NvList<'_>) -> Result<Vec<u64>> {
             token: "nv_child",
             where_: Location::Vdev { guid: 0 },
         })?;
-        out.push(nv_u64(&child, "guid")?);
+        out.push(child_source(&child)?);
     }
     Ok(out)
+}
+
+/// Whether a member carrying any of `guids` was supplied.
+fn any_member_present(
+    guids: &[u64],
+    member_of: &mut impl FnMut(u64) -> Result<Option<usize>>,
+) -> Result<bool> {
+    for guid in guids {
+        if member_of(*guid)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Find the member whose label's top-level `guid` equals `guid`, whichever of
@@ -969,6 +1133,299 @@ mod tests {
         assert_eq!(role_of(&text), TopLevelRole::Other);
         let untyped = vec![xdr::u64_pair("id", 1), xdr::u64_pair("is_log", 1)];
         assert_eq!(role_of(&untyped), TopLevelRole::Other);
+    }
+
+    // Tree shapes as the real pools' labels write them: a `replacing` node's
+    // old child is plain and its new child carries `resilver_txg` and a `DTL`; a
+    // `spare` node's original may carry `offline` and a `DTL`, and its spare is
+    // marked `is_spare`.
+    const MIRROR_CHILD: u64 = 10;
+    const ORIGINAL: u64 = 20;
+    const FILLED: u64 = 30;
+    const COLUMN_A: u64 = 11;
+    const COLUMN_B: u64 = 12;
+
+    fn device(guid: u64, extra: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+        let mut pairs = vec![
+            xdr::str_pair("type", "file"),
+            xdr::u64_pair("id", 0),
+            xdr::u64_pair("guid", guid),
+            xdr::str_pair("path", "/dev/x"),
+            xdr::u64_pair("create_txg", 4),
+        ];
+        pairs.extend(extra);
+        pairs
+    }
+
+    fn node(kind: &str, children: &[Vec<Vec<u8>>]) -> Vec<Vec<u8>> {
+        vec![
+            xdr::str_pair("type", kind),
+            xdr::u64_pair("id", 1),
+            xdr::u64_pair("guid", 99),
+            xdr::u64_pair("whole_disk", 0),
+            xdr::list_array_pair("children", children),
+        ]
+    }
+
+    fn new_disk() -> Vec<Vec<u8>> {
+        device(
+            FILLED,
+            vec![xdr::u64_pair("DTL", 144), xdr::u64_pair("resilver_txg", 25)],
+        )
+    }
+
+    fn replacing() -> Vec<Vec<u8>> {
+        node("replacing", &[device(ORIGINAL, vec![]), new_disk()])
+    }
+
+    fn spare_in_use(original_extra: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+        let spare = device(
+            FILLED,
+            vec![xdr::u64_pair("is_spare", 1), xdr::u64_pair("DTL", 73)],
+        );
+        node("spare", &[device(ORIGINAL, original_extra), spare])
+    }
+
+    fn top(kind: &str, children: &[Vec<Vec<u8>>]) -> Vec<Vec<u8>> {
+        vec![
+            xdr::str_pair("type", kind),
+            xdr::u64_pair("ashift", 12),
+            xdr::list_array_pair("children", children),
+        ]
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Shape {
+        Mirror(Vec<usize>),
+        Columns(Vec<Option<usize>>),
+    }
+
+    /// The layout `top_pairs` resolves to when exactly the devices in `present`
+    /// are supplied; a device's member index is its place in `present`.
+    fn layout_with(top_pairs: &[Vec<u8>], present: &[u64]) -> core::result::Result<Shape, Error> {
+        let bytes = xdr::top_level(top_pairs);
+        let vtree = NvList::from_bytes(&bytes).unwrap();
+        let layout = layout_from_tree(&vtree, &mut |guid| {
+            Ok(present.iter().position(|p| *p == guid))
+        })?;
+        Ok(match layout {
+            Layout::Mirror(idx) => Shape::Mirror(idx),
+            Layout::RaidZ1 { children, .. } => Shape::Columns(children),
+            Layout::Single(_) => unreachable!("only mirrors and RAID-Z1 are built here"),
+        })
+    }
+
+    fn mirror_of(second: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+        top("mirror", &[device(MIRROR_CHILD, vec![]), second])
+    }
+
+    fn raidz_of(third: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+        top(
+            "raidz",
+            &[device(COLUMN_A, vec![]), device(COLUMN_B, vec![]), third],
+        )
+    }
+
+    fn incomplete() -> Error {
+        Error::UnsupportedTopology("topo_replace_incomplete")
+    }
+
+    #[test]
+    fn a_mirror_reads_from_the_old_child_of_a_replacing_node() {
+        let tree = mirror_of(replacing());
+        assert_eq!(layout_with(&tree, &[ORIGINAL]), Ok(Shape::Mirror(vec![0])));
+        assert_eq!(
+            layout_with(&tree, &[MIRROR_CHILD, ORIGINAL]),
+            Ok(Shape::Mirror(vec![0, 1]))
+        );
+    }
+
+    #[test]
+    fn the_new_child_of_a_replacing_node_is_never_a_source() {
+        let tree = mirror_of(replacing());
+        assert_eq!(
+            layout_with(&tree, &[FILLED, ORIGINAL]),
+            Ok(Shape::Mirror(vec![1]))
+        );
+        assert_eq!(
+            layout_with(&tree, &[MIRROR_CHILD, FILLED, ORIGINAL]),
+            Ok(Shape::Mirror(vec![0, 2]))
+        );
+        assert_eq!(
+            layout_with(&tree, &[MIRROR_CHILD, FILLED]),
+            Ok(Shape::Mirror(vec![0]))
+        );
+    }
+
+    #[test]
+    fn only_the_new_child_of_a_replacing_node_is_refused_as_incomplete() {
+        let tree = mirror_of(replacing());
+        assert_eq!(layout_with(&tree, &[FILLED]), Err(incomplete()));
+        let missing = Error::BadLabel(LabelReason::MemberMissing);
+        assert_eq!(layout_with(&tree, &[]), Err(missing));
+    }
+
+    #[test]
+    fn a_new_child_without_resilver_txg_proves_nothing_about_either_child() {
+        let finished = node(
+            "replacing",
+            &[device(ORIGINAL, vec![]), device(FILLED, vec![])],
+        );
+        let tree = mirror_of(finished);
+        assert_eq!(layout_with(&tree, &[ORIGINAL]), Err(incomplete()));
+        assert_eq!(layout_with(&tree, &[FILLED]), Err(incomplete()));
+        assert_eq!(
+            layout_with(&tree, &[MIRROR_CHILD, ORIGINAL, FILLED]),
+            Ok(Shape::Mirror(vec![0]))
+        );
+    }
+
+    #[test]
+    fn an_old_child_that_may_have_missed_writes_is_not_a_source() {
+        for key in [
+            "offline",
+            "faulted",
+            "degraded",
+            "removed",
+            "not_present",
+            "unspare",
+            "DTL",
+            "resilver_txg",
+            "rebuild_txg",
+            "a_key_from_a_later_release",
+        ] {
+            let marked = node(
+                "replacing",
+                &[device(ORIGINAL, vec![xdr::u64_pair(key, 1)]), new_disk()],
+            );
+            let tree = mirror_of(marked);
+            assert_eq!(layout_with(&tree, &[ORIGINAL]), Err(incomplete()), "{key}");
+            assert_eq!(
+                layout_with(&tree, &[MIRROR_CHILD, ORIGINAL, FILLED]),
+                Ok(Shape::Mirror(vec![0])),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_old_child_with_only_the_usual_keys_is_a_source() {
+        let usual = vec![
+            xdr::str_pair("devid", "ata-x"),
+            xdr::str_pair("phys_path", "pci-0"),
+            xdr::u64_pair("whole_disk", 1),
+            xdr::u64_pair("com.delphix:vdev_zap_leaf", 69),
+        ];
+        let tree = mirror_of(node("replacing", &[device(ORIGINAL, usual), new_disk()]));
+        assert_eq!(layout_with(&tree, &[ORIGINAL]), Ok(Shape::Mirror(vec![0])));
+    }
+
+    #[test]
+    fn a_spare_node_reads_from_an_original_with_no_sign_of_missed_writes() {
+        let tree = mirror_of(spare_in_use(vec![]));
+        assert_eq!(layout_with(&tree, &[ORIGINAL]), Ok(Shape::Mirror(vec![0])));
+        assert_eq!(
+            layout_with(&tree, &[FILLED, ORIGINAL]),
+            Ok(Shape::Mirror(vec![1]))
+        );
+    }
+
+    #[test]
+    fn a_spare_standing_in_for_an_offline_original_is_not_a_source() {
+        let offline = vec![xdr::u64_pair("DTL", 397), xdr::u64_pair("offline", 1)];
+        let tree = mirror_of(spare_in_use(offline));
+        assert_eq!(layout_with(&tree, &[ORIGINAL]), Err(incomplete()));
+        assert_eq!(layout_with(&tree, &[FILLED]), Err(incomplete()));
+        assert_eq!(layout_with(&tree, &[FILLED, ORIGINAL]), Err(incomplete()));
+        assert_eq!(
+            layout_with(&tree, &[MIRROR_CHILD, FILLED]),
+            Ok(Shape::Mirror(vec![0]))
+        );
+    }
+
+    #[test]
+    fn a_node_that_isnt_two_devices_with_one_marked_is_no_source() {
+        let unmarked_spare = node("spare", &[device(ORIGINAL, vec![]), device(FILLED, vec![])]);
+        let one_child = node("replacing", &[device(ORIGINAL, vec![])]);
+        let three_children = node(
+            "replacing",
+            &[device(ORIGINAL, vec![]), new_disk(), device(40, vec![])],
+        );
+        let nested = node("replacing", &[device(ORIGINAL, vec![]), replacing()]);
+        let swapped = node("replacing", &[new_disk(), device(ORIGINAL, vec![])]);
+        let not_a_disk = node(
+            "replacing",
+            &[
+                vec![
+                    xdr::str_pair("type", "mirror"),
+                    xdr::u64_pair("guid", ORIGINAL),
+                ],
+                new_disk(),
+            ],
+        );
+        for (name, shape) in [
+            ("unmarked spare", unmarked_spare),
+            ("one child", one_child),
+            ("three children", three_children),
+            ("nested node", nested),
+            ("new child first", swapped),
+            ("original not a disk", not_a_disk),
+        ] {
+            let tree = mirror_of(shape);
+            assert_eq!(layout_with(&tree, &[ORIGINAL]), Err(incomplete()), "{name}");
+        }
+    }
+
+    #[test]
+    fn raid_z1_counts_a_replacing_column_present_through_its_old_child() {
+        let tree = raidz_of(replacing());
+        assert_eq!(
+            layout_with(&tree, &[COLUMN_A, COLUMN_B, ORIGINAL]),
+            Ok(Shape::Columns(vec![Some(0), Some(1), Some(2)]))
+        );
+        assert_eq!(
+            layout_with(&tree, &[COLUMN_B, ORIGINAL]),
+            Ok(Shape::Columns(vec![None, Some(0), Some(1)]))
+        );
+        assert_eq!(
+            layout_with(&tree, &[COLUMN_A, ORIGINAL]),
+            Ok(Shape::Columns(vec![Some(0), None, Some(1)]))
+        );
+    }
+
+    #[test]
+    fn raid_z1_never_reads_a_column_from_the_new_child() {
+        let tree = raidz_of(replacing());
+        assert_eq!(
+            layout_with(&tree, &[COLUMN_A, COLUMN_B, FILLED]),
+            Ok(Shape::Columns(vec![Some(0), Some(1), None]))
+        );
+        assert_eq!(
+            layout_with(&tree, &[COLUMN_A, COLUMN_B, FILLED, ORIGINAL]),
+            Ok(Shape::Columns(vec![Some(0), Some(1), Some(3)]))
+        );
+    }
+
+    #[test]
+    fn raid_z1_names_the_new_child_when_it_alone_would_have_made_the_read_possible() {
+        let tree = raidz_of(replacing());
+        assert_eq!(layout_with(&tree, &[COLUMN_A, FILLED]), Err(incomplete()));
+        assert_eq!(layout_with(&tree, &[COLUMN_B, FILLED]), Err(incomplete()));
+        let degraded = Error::UnsupportedTopology("topo_raidz_degraded");
+        assert_eq!(layout_with(&tree, &[ORIGINAL, FILLED]), Err(degraded));
+        let degraded = Error::UnsupportedTopology("topo_raidz_degraded");
+        assert_eq!(layout_with(&tree, &[COLUMN_A]), Err(degraded));
+    }
+
+    #[test]
+    fn raid_z1_with_a_spare_for_an_offline_column_is_refused_as_incomplete() {
+        let offline = vec![xdr::u64_pair("DTL", 397), xdr::u64_pair("offline", 1)];
+        let tree = raidz_of(spare_in_use(offline));
+        assert_eq!(
+            layout_with(&tree, &[COLUMN_A, COLUMN_B, ORIGINAL, FILLED]),
+            Ok(Shape::Columns(vec![Some(0), Some(1), None]))
+        );
+        assert_eq!(layout_with(&tree, &[COLUMN_A, FILLED]), Err(incomplete()));
     }
 
     /// The label tests damage the committed fixtures, whose metadata is

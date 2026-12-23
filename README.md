@@ -34,6 +34,14 @@ path and no `BlockWrite`.
   in odd mebibytes of the vdev, where parity and the first data column trade
   places; that mapping is checked against pools OpenZFS 2.3.9 wrote, healthy and
   with each member missing in turn.
+- **Disks being replaced and spares in use:** A mirror or RAID-Z1 child that is
+  a `replacing` or `spare` node reads from its original disk when the label
+  shows nothing that says it missed a write (no `offline`, `faulted`, `DTL` or
+  `resilver_txg`) and the other child is the one being filled. The new disk of
+  an unfinished replace and a spare are never read from, because they may be
+  partial and the labels don't prove a resilver finished. When only such a
+  device is present the pool is refused (`topo_replace_incomplete`). A spare
+  that took over from an offline disk reads through the mirror's other member.
 - **A log vdev beside the data vdev:** A pool whose only extra top-level vdev
   is a log (SLOG) vdev reads from its data vdev, because a log vdev holds the
   intent log and never committed data. Hand over the log vdev's member as well:
@@ -91,6 +99,10 @@ never a wrong read:
   Proxmox's RAID0, RAID10, or a pool with special or dedup vdevs, and a pool
   with a log vdev whose member isn't supplied or that has any other extra vdev
   too. A lone log vdev beside the data vdev reads (see above).
+- **A replace or spare it can't prove complete** (`topo_replace_incomplete`):
+  Only the new disk of a replace in progress, or a spare, is present, or the
+  original's label carries a sign it missed writes. A single-disk pool being
+  replaced has no mirror to read and refuses as `topo_unknown`.
 - RAID-Z2/3 and dRAID, gang blocks (`gang_block`), and encrypted datasets
   (`encryption`; an unencrypted `/boot` beside them still reads).
 - Skein and Edon-R checksums, block by block (`csum_skein`, `csum_edonr`).

@@ -103,6 +103,52 @@ fn expected(pool: &str) -> Expect {
     }
 }
 
+/// What a run with only some of a pool's members must do, for the pools whose
+/// tree has a `replacing` or `spare` node. `Err` is the refusal token. The
+/// reasons are in each pool's transcripts: the old child of a `replacing` node
+/// holds every block, the new child (`resilver_txg` in its label) may not, and
+/// the original of a `spare` node carries `offline: 1` and a `DTL`, so nothing
+/// in the labels says the spare finished filling.
+fn variant_expectation(pool: &str, keep: &[usize]) -> Option<Result<(), &'static str>> {
+    let has = |i: usize| keep.contains(&i);
+    match pool {
+        // Members: 0 mirror child, 1 old, 2 new.
+        "real_mirror_replacing" => Some(if has(0) || has(1) {
+            Ok(())
+        } else {
+            Err("topo_replace_incomplete")
+        }),
+        // Members: 0 mirror child, 1 original (offline, so its own label is
+        // from txg 4 and names a plain mirror), 2 spare.
+        "real_mirror_spare_inuse" => Some(if has(0) || (has(1) && !has(2)) {
+            Ok(())
+        } else {
+            Err("topo_replace_incomplete")
+        }),
+        // Members: 0 mirror child, 1 replacement, 2 the detached old disk. Its
+        // last label (state 0, txg 0) still shows the `replacing` node, with a
+        // `DTL` on itself and no `resilver_txg` on the new disk, so nothing in
+        // it proves the old disk holds the pool's current blocks.
+        "real_mirror_replaced" => Some(if has(0) || has(1) {
+            Ok(())
+        } else {
+            Err("topo_replace_incomplete")
+        }),
+        // Members: 0 and 1 columns, 2 old, 3 new.
+        "real_raidz1_replacing" => {
+            let missing = [0, 1, 2].iter().filter(|i| !has(**i)).count();
+            Some(if missing <= 1 {
+                Ok(())
+            } else if has(3) && !has(2) && missing == 2 {
+                Err("topo_replace_incomplete")
+            } else {
+                Err("topo_raidz_degraded")
+            })
+        }
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 struct Report {
     open: Option<String>,
@@ -897,6 +943,66 @@ fn judge(pool: &str, rep: &Report) -> Result<(), String> {
     }
 }
 
+/// The member sets a pool is opened with: all, each one left out, each one
+/// alone (mirrors), and reversed. The RAID-Z1 with a `replacing` node also
+/// leaves out each pair, since two missing columns are the case that matters
+/// (a mirror's pairs are its "only one" runs).
+fn member_variants(name: &str, meta: &PoolMeta) -> Vec<(String, Vec<usize>)> {
+    let all: Vec<usize> = (0..meta.members.len()).collect();
+    let mut variants: Vec<(String, Vec<usize>)> = vec![("all members".into(), all.clone())];
+    let redundant = meta.topology.contains("mirror") || meta.topology.contains("raidz1");
+    if redundant && all.len() > 1 && all.len() <= 6 {
+        for skip in &all {
+            variants.push((
+                format!("without member {skip}"),
+                all.iter().copied().filter(|i| i != skip).collect(),
+            ));
+        }
+        if meta.topology.contains("mirror") {
+            for only_one in &all {
+                variants.push((format!("only member {only_one}"), vec![*only_one]));
+            }
+        }
+    }
+    if name == "real_raidz1_replacing" {
+        for a in 0..all.len() {
+            for b in a + 1..all.len() {
+                variants.push((
+                    format!("without members {a} and {b}"),
+                    all.iter().copied().filter(|i| *i != a && *i != b).collect(),
+                ));
+            }
+        }
+    }
+    if all.len() > 1 {
+        variants.push((
+            "reversed member order".into(),
+            all.iter().rev().copied().collect(),
+        ));
+    }
+    variants
+}
+
+fn check_variant_expectation(
+    name: &str,
+    label: &str,
+    keep: &[usize],
+    rep: &Report,
+) -> Option<String> {
+    let want = variant_expectation(name, keep)?;
+    let got = rep.open.as_deref();
+    let ok = match want {
+        Ok(()) => rep.clean(),
+        Err(token) => got.is_some_and(|t| t.starts_with(token)),
+    };
+    (!ok).then(|| {
+        format!(
+            "{name} [{label}]: wanted {want:?}, got open={got:?} clean={}",
+            rep.clean()
+        )
+    })
+}
+
 fn run_batch(root: &Path, raw: &Path, keep_raw: bool, only: &[String]) -> Vec<String> {
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(root)
         .unwrap()
@@ -917,28 +1023,7 @@ fn run_batch(root: &Path, raw: &Path, keep_raw: bool, only: &[String]) -> Vec<St
             continue;
         }
         let meta = load_meta(&dir);
-        let all: Vec<usize> = (0..meta.members.len()).collect();
-        let mut variants: Vec<(String, Vec<usize>)> = vec![("all members".into(), all.clone())];
-        let redundant = meta.topology.contains("mirror") || meta.topology.contains("raidz1");
-        if redundant && all.len() > 1 && all.len() <= 6 {
-            for skip in &all {
-                variants.push((
-                    format!("without member {skip}"),
-                    all.iter().copied().filter(|i| i != skip).collect(),
-                ));
-            }
-            if meta.topology.contains("mirror") {
-                for only_one in &all {
-                    variants.push((format!("only member {only_one}"), vec![*only_one]));
-                }
-            }
-        }
-        if all.len() > 1 {
-            variants.push((
-                "reversed member order".into(),
-                all.iter().rev().copied().collect(),
-            ));
-        }
+        let variants = member_variants(&name, &meta);
         let mut first_signature = String::new();
         for (i, (label, keep)) in variants.iter().enumerate() {
             let rep = run_variant(&meta, raw, keep);
@@ -979,6 +1064,7 @@ fn run_batch(root: &Path, raw: &Path, keep_raw: bool, only: &[String]) -> Vec<St
             if i > 0 && rep.wrong() {
                 failures.push(format!("{name} [{label}]: WRONG OUTPUT OR PANIC"));
             }
+            failures.extend(check_variant_expectation(&name, label, keep, &rep));
         }
         if !keep_raw {
             let _ = std::fs::remove_dir_all(raw.join(&name));

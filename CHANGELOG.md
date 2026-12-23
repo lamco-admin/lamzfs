@@ -50,6 +50,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Refusal tokens `tinyzap` and `draid_failure_domains` for the two OpenZFS 2.5
   features that aren't read-only compatible, and `zap_micro_reserved`, described
   under Changed. Before, the two features were `feat_unknown_read_incompat`.
+- A mirror or RAID-Z1 whose child is a `replacing` or `spare` node (a disk being
+  replaced, or a hot spare standing in) now reads from the one device of that
+  node that provably holds every block, where it counted as a missing member
+  (`label_member_missing`, or `topo_raidz_degraded` for a RAID-Z1 column). That
+  device is the node's first child, the original, and only when its label entry
+  carries nothing but the plain keys (`type`, `id`, `guid`, `path`, `devid`,
+  `phys_path`, `whole_disk`, `create_txg` and the per-vdev ZAP reference), so no
+  `offline`, `faulted`, `removed`, `DTL`, `resilver_txg` or unknown key says it
+  missed a write, and the node's second child is positively the one being filled
+  (a disk with `resilver_txg`, or a spare marked `is_spare`). The second child
+  is never read: a resilver may be unfinished, and the labels don't prove it
+  finished. A node that doesn't fit (another child count, a nested node, a
+  child that isn't a disk or file) has no source. When the only devices present
+  are ones held back like that, the pool is refused with the new
+  `UnsupportedTopology("topo_replace_incomplete")` instead of
+  `label_member_missing` or `topo_raidz_degraded`. A pool whose spare took over
+  from an offline disk reads from its other mirror member, or refuses when that
+  is absent. Checked against pools OpenZFS 2.3.9 wrote: a mirror with a
+  `replacing` child mid-resilver, a mirror with a spare in use, a finished
+  replace, and a RAID-Z1 mid-replace, each with every member and every
+  combination of members left out.
 
 - `Zfs::bootfs` returns the pool's `bootfs` dataset as its path under the pool
   root (`[]` is the root dataset), or `None` when the property isn't set. It
